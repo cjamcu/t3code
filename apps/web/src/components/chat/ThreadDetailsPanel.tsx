@@ -1,4 +1,6 @@
+import { BotChatDetails } from "../bots/BotChat";
 import type {
+  BotDirectory,
   EditorId,
   EnvironmentId,
   ProjectId,
@@ -59,6 +61,7 @@ interface ThreadDetailsPanelProps extends Pick<
   ComponentProps<typeof ThreadDetailsCard>,
   "anchor" | "handle"
 > {
+  bot?: BotDirectory[number] | undefined;
   forceNewWorktree?: boolean;
   environmentId: EnvironmentId;
   threadId: ThreadId;
@@ -102,6 +105,21 @@ interface ThreadDetailsPanelProps extends Pick<
 }
 
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+  const { bot, environmentId, threadId, anchor, handle } = props;
+  if (!bot) return <ProjectThreadDetailsPanel {...props} />;
+  return (
+    <ThreadDetailsCard
+      threadRef={{ environmentId, threadId }}
+      anchor={anchor}
+      handle={handle}
+      contentKey="bot"
+    >
+      {() => <BotChatDetails bot={bot} threadId={threadId} environmentId={environmentId} />}
+    </ThreadDetailsCard>
+  );
+}
+
+function ProjectThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const visible = useClientSettings(resolveThreadDetailsVisibility);
   const order = useClientSettings(resolveThreadDetailsOrder);
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);

@@ -1,4 +1,5 @@
 import {
+  CalendarClockIcon,
   PanelBottomIcon,
   PanelRightIcon,
   SquareMenuIcon,
@@ -23,6 +24,7 @@ import { preloadThreadTerminalDrawer } from "../PersistentThreadTerminals";
 const THREAD_PANEL_HEADER_INSET_PX = 12;
 
 export interface PanelLayoutControlsProps {
+  botChat?: boolean;
   showThreadPanelControl?: boolean;
   showTerminalControl?: boolean;
   showRightPanelControl?: boolean;
@@ -43,6 +45,7 @@ export interface PanelLayoutControlsProps {
 }
 
 export const PanelLayoutControls = memo(function PanelLayoutControls({
+  botChat,
   showThreadPanelControl = true,
   showTerminalControl = true,
   showRightPanelControl = true,
@@ -69,20 +72,22 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       className="relative shrink-0 [-webkit-app-region:no-drag]"
       pressed={threadPanelOpen}
       onPressedChange={threadPanelPresentation === "popover" ? undefined : onToggleThreadPanel}
-      aria-label={gt`Toggle thread details panel`}
+      aria-label={botChat ? gt`Bot routines and events` : gt`Toggle thread details panel`}
       variant="ghost"
       size="sm"
     >
-      <SquareMenuIcon className="size-4" />
+      {botChat ? <CalendarClockIcon className="size-4" /> : <SquareMenuIcon className="size-4" />}
     </Toggle>
   );
   const threadPanelControl = (
     <SharedTooltipTrigger
       render={<span className="flex shrink-0" data-thread-panel-toggle />}
       label={
-        threadPanelShortcutLabel
-          ? gt`Toggle thread details (${{ shortcut: threadPanelShortcutLabel }})`
-          : gt`Toggle thread details`
+        botChat
+          ? gt`Bot routines and events`
+          : threadPanelShortcutLabel
+            ? gt`Toggle thread details (${{ shortcut: threadPanelShortcutLabel }})`
+            : gt`Toggle thread details`
       }
       side="bottom"
     >

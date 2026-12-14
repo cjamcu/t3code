@@ -1,3 +1,8 @@
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import type { ProjectService } from "../project/ProjectService.ts";
+import type { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import type { ServerSettingsService } from "../serverSettings.ts";
 import {
   type AgentToolsList,
   type AgentToolsMcpServer,
@@ -126,3 +131,54 @@ export function listAgentTools(input: {
       .toSorted(byName),
   };
 }
+
+/** Use the same folder scan and effective settings for the composer and bot tools. */
+export const loadAgentTools = Effect.fn("loadAgentTools")(function* ({
+  projectService,
+  providerRegistry,
+  serverSettings,
+  projectId,
+  worktreePath,
+  overrides,
+}: {
+  projectService: ProjectService["Service"];
+  providerRegistry: ProviderRegistry["Service"];
+  serverSettings: ServerSettingsService["Service"];
+  projectId: ProjectId | null;
+  worktreePath: string | null | undefined;
+  overrides: ThreadToolOverrides | undefined;
+}) {
+  // Some providers (Claude) scan skills per folder: the thread's worktree or project root.
+  const cwd =
+    worktreePath ??
+    (projectId === null
+      ? undefined
+      : Option.getOrUndefined(
+          Option.map(
+            yield* projectService
+              .getById(projectId)
+              .pipe(Effect.orElseSucceed(() => Option.none())),
+            (project) => project.workspaceRoot,
+          ),
+        ));
+  if (cwd !== undefined) {
+    const scanCwd = yield* projectService.workspaceScanDirectory(cwd);
+    yield* Effect.forEach(
+      (yield* providerRegistry.getProviders).filter((provider) => provider.enabled),
+      (provider) =>
+        providerRegistry.refreshWorkspaceSnapshot({
+          instanceId: provider.instanceId,
+          cwd,
+          scanCwd,
+        }),
+      { concurrency: "unbounded", discard: true },
+    );
+  }
+  return listAgentTools({
+    settings: yield* serverSettings.getSettings,
+    projectId,
+    overrides,
+    providers: yield* providerRegistry.getProviders,
+    cwd,
+  });
+});

@@ -1,3 +1,12 @@
+import { openBots } from "./bots/botDialogStore";
+import {
+  BotSidebar,
+  botDirectoriesAtom,
+  SidebarViewFilter,
+  sidebarBots,
+  type SidebarView,
+} from "./bots/BotSidebar";
+import { BOT_PROJECT_ID } from "@t3tools/contracts";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { m } from "../i18n/messages";
@@ -885,7 +894,7 @@ function isOptimisticDropReleased(input: {
 
 // Build maps in a hook so the compiler can prove they are frozen and cache them.
 function useSidebarLookups() {
-  const projects = useProjects();
+  const projects = useProjects().filter((project) => project.id !== BOT_PROJECT_ID);
   const environments = useEnvironmentIdentities();
   const serverConfigs = useServerConfigs();
   const providerEntriesByEnvironment = useAtomValue(sidebarProviderEntriesAtom);
@@ -1101,6 +1110,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const [optimisticDrop, setOptimisticDrop] = useState<SidebarOptimisticDrop | null>(null);
   const threadSearchInputRef = useRef<HTMLInputElement>(null);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
+  const [sidebarView, setSidebarView] = useState<SidebarView>("all");
   const [searchHighlightKey, setSearchHighlightKey] = useState<string | null>(null);
   const [scrollActiveSearchResult, setScrollActiveSearchResult] = useState(true);
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
@@ -1188,7 +1198,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     canClearMissingScope: allProjectSnapshotsReady && allProjectConfigsReady,
   });
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
-  const threads = useQuietThreadShells(isSearchingThreads);
+  const { directories, dedicated } = useAtomValue(botDirectoriesAtom);
+  const view = directories.length ? sidebarView : "all";
+  const botsOnly = view === "bots";
+  const botCount = directories.reduce((count, d) => count + d.bots.length, 0);
+  const shells = useQuietThreadShells(isSearchingThreads && !botsOnly);
+  const threads =
+    (isSearchingThreads && view === "all") || !dedicated.size
+      ? shells
+      : shells.filter((t) => !dedicated.has(threadShellKey(t)));
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
   const listedThreads =
     promotingDraftThreadKeys.length === 0
@@ -1274,7 +1292,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           }),
         )
       : undefined;
-  const threadSearch = useThreadSearch(connectedEnvironmentIds, threadSearchQuery, {
+  const threadSearch = useThreadSearch(connectedEnvironmentIds, botsOnly ? "" : threadSearchQuery, {
     ...(scopedProjectGroups.length === 0
       ? {}
       : { projectIdsByEnvironment: groupProjectIdsByEnvironment(scopedProjectRefs) }),
@@ -1523,7 +1541,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       // Keep the unvirtualized sidebar search list bounded when a query matches a large project name.
       titleLimit: 50,
     });
-  const threadSearchResults = [...threadTitleResults, ...threadContentResults];
+  const threadSearchResults = botsOnly ? [] : [...threadTitleResults, ...threadContentResults];
   // Only rows listed for their messages show one, and open find on it.
   const threadSearchMatchByKey = new Map(
     threadContentResults.flatMap((thread) => {
@@ -1572,9 +1590,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   // Draft rows sit above the threads, so jumps and traversal reach them first.
   // Search hides them, so they drop out while it is open.
-  const listedDraftIds = isSearchingThreads ? EMPTY_DRAFT_IDS : draftIds;
+  const listedDraftIds = isSearchingThreads || botsOnly ? EMPTY_DRAFT_IDS : draftIds;
   const draftIdByRowKey = new Map<string, DraftId>(listedDraftIds.map((id) => [`draft:${id}`, id]));
-  const orderedRowKeys = [...draftIdByRowKey.keys(), ...orderedThreadKeys];
+  const orderedRowKeys = botsOnly ? [] : [...draftIdByRowKey.keys(), ...orderedThreadKeys];
   const routeDraftRowKey = `draft:${routeDraftIdForRows}`;
   const routeRowKey = draftIdByRowKey.has(routeDraftRowKey) ? routeDraftRowKey : routeRowThreadKey;
 
@@ -1645,8 +1663,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     void router.navigate({ to: "/draft/$draftId", params: { draftId } });
   };
 
+  const changeSidebarView = (next: SidebarView) => {
+    if (next === view) return;
+    clearSelection();
+    setThreadSearchQuery("");
+    setSearchHighlightKey(null);
+    setSidebarView(next);
+    scrollSidebarToTop(sidebarContentRef.current);
+  };
   const clearThreadSearch = () => {
-    useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
+    if (!botsOnly) useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
     setThreadSearchQuery("");
     setScrollActiveSearchResult(true);
     setSearchHighlightKey(null);
@@ -1664,12 +1690,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
   const handleThreadSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (event.key === "Enter" && threadSearchResults.length === 0)
+    if (!botsOnly && event.key === "Enter" && threadSearchResults.length === 0)
       useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
     if (event.key === "Escape" && isSearchingThreads) {
       event.preventDefault();
       event.stopPropagation();
       clearThreadSearch();
+      return;
+    }
+    if (botsOnly && event.key === "Enter") {
+      event.preventDefault();
+      const first = sidebarBots(directories, threadSearchQuery, shells)[0];
+      if (first) {
+        if (first.bot.threadId)
+          navigateToThread(scopeThreadRef(first.environmentId, first.bot.threadId));
+        else openBots(first.environmentId, { kind: "detail", name: first.bot.name });
+      }
       return;
     }
     if (threadSearchResults.length === 0) return;
@@ -3619,6 +3655,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   projectGroups.length,
                 )
               }
+              botsOnly={botsOnly}
               searchInputRef={threadSearchInputRef}
               searchQuery={threadSearchQuery}
               onSearchQueryChange={(value) => {
@@ -3632,11 +3669,33 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               activeSearchResultIndex={activeSearchResultIndex}
               onClearSearch={clearThreadSearch}
             />
+            {directories.length > 0 ? (
+              <SidebarViewFilter
+                view={view}
+                botCount={botCount}
+                threadCount={
+                  searchableThreads.filter((t) => !dedicated.has(threadShellKey(t))).length +
+                  draftIds.length
+                }
+                onChange={changeSidebarView}
+              />
+            ) : null}
           </SidebarGroup>
         }
       >
         <SidebarGroup className="flex-1" role="presentation">
-          {isSearchingThreads ? (
+          {botsOnly || (view === "all" && !isSearchingThreads && botCount > 0) ? (
+            <BotSidebar
+              chats={shells}
+              query={threadSearchQuery}
+              onShowAll={botsOnly ? undefined : () => changeSidebarView("bots")}
+              directories={directories}
+              labels={environmentLabelById}
+              active={routeThreadRef}
+              onOpen={navigateToThread}
+            />
+          ) : null}
+          {isSearchingThreads && !botsOnly ? (
             threadSearchResults.length > 0 ? (
               <DndContext
                 sensors={dndSensors}
@@ -3721,7 +3780,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             )
           ) : null}
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
-          {showEmptyState ? (
+          {showEmptyState && !botsOnly ? (
             <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-muted-foreground/60">
               {projects.length === 0 ? (
                 <>
@@ -3761,7 +3820,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               )}
             </div>
           ) : null}
-          {!isSearchingThreads ? (
+          {!isSearchingThreads && !botsOnly ? (
             <DndContext
               sensors={dndSensors}
               autoScroll={isContextDrag ? false : SIDEBAR_AUTO_SCROLL}

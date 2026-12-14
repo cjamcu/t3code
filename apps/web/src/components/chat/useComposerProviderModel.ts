@@ -37,6 +37,7 @@ export function useComposerProviderModel(
     readonly projectModelSelection: ModelSelection | null | undefined;
     readonly promptInjectionState: ReturnType<typeof getComposerPromptInjectionState>;
     readonly threadStarted: boolean;
+    readonly useThreadModel?: boolean;
   },
 ) {
   const {
@@ -59,13 +60,22 @@ export function useComposerProviderModel(
     activeProjectId,
   );
   const selection = resolveComposerProviderSelection({
-    entries: providerInstanceEntries,
-    candidateInstanceIds: [
-      draftModelSelectionApplies(draftModelState, threadStarted)
-        ? draftModelState.activeProvider
-        : null,
-      ...candidateInstanceIds,
-    ],
+    // A bot should report an unavailable provider instead of falling back to another account.
+    entries:
+      input.useThreadModel && threadModelSelection
+        ? providerInstanceEntries.filter(
+            (entry) => entry.instanceId === threadModelSelection.instanceId,
+          )
+        : providerInstanceEntries,
+    candidateInstanceIds:
+      input.useThreadModel && threadModelSelection
+        ? [threadModelSelection.instanceId]
+        : [
+            draftModelSelectionApplies(draftModelState, threadStarted)
+              ? draftModelState.activeProvider
+              : null,
+            ...candidateInstanceIds,
+          ],
     lockedProvider,
     lockedInstanceId,
   });
@@ -74,8 +84,8 @@ export function useComposerProviderModel(
   const selectedProvider: ProviderDriverKind =
     selection.selectedProviderEntry?.driverKind ?? selection.requestedDriverKind;
   const modelState = deriveEffectiveComposerModelState({
-    draft: draftModelState,
-    threadStarted,
+    draft: input.useThreadModel ? null : draftModelState,
+    threadStarted: input.useThreadModel || threadStarted,
     providers: providerStatuses,
     selectedProvider,
     selectedInstanceId,

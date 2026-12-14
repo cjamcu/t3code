@@ -5,6 +5,18 @@ import { finishCustomSnooze, useCustomSnoozeRequest } from "./customSnoozeDialog
 import { DialogWindow } from "./DialogWindow";
 import { mcpAppDialogRequestAtom } from "./mcp/useInAnotherAppDialogStore";
 
+import { botDialogRequestAtom } from "./bots/botDialogStore";
+const LazyBotDialog = lazy(() => import("./bots/BotDialog"));
+export function BotDialogHost() {
+  const request = useAtomValue(botDialogRequestAtom);
+  if (!request) return null;
+  return (
+    <Suspense fallback={null}>
+      <LazyBotDialog requested={request.environmentId} destination={request.destination} />
+    </Suspense>
+  );
+}
+
 const LazyCustomSnoozeDialog = lazy(() =>
   import("./CustomSnoozeDialog").then((module) => ({ default: module.CustomSnoozeDialog })),
 );

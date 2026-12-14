@@ -22,6 +22,8 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
+import * as BotPanel from "../bots/BotPanel.ts";
+import * as Bots from "../bots/Bots.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
@@ -69,6 +71,7 @@ const codexAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
 };
 
 interface LaunchFixtureOptions {
+  readonly botFolder?: string;
   readonly workspaceRoot: string;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
@@ -204,8 +207,10 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
       scratchRoot: Effect.succeedNone,
       settledScratchRoot: Effect.succeedNone,
       ensureScratchProject: Effect.die("unused"),
+      ensureBotProject: options.botFolder ? Effect.succeed({ projectId }) : Effect.die("unused"),
       isScratchProject: () => Effect.succeed(false),
-      folderForThread: () => Effect.succeedNone,
+      folderForThread: () =>
+        options.botFolder ? Effect.succeedSome(options.botFolder) : Effect.succeedNone,
       namedProjectsRoot: "/projects",
       createNamedProject: () => Effect.die("unused"),
     }),
@@ -325,6 +330,129 @@ const preparationSettled = (threadId: ThreadId) =>
     );
     return yield* threads.getThreadProjection(threadId);
   });
+
+it.live(
+  "bot sidebar streams case changes from separate CLI connections without profile contents",
+  () =>
+    withGitRepo("bot-directory-", ({ tmp, repo }) =>
+      Effect.gen(function* () {
+        const profile = {
+          name: "Review",
+          goal: "Private goal",
+          memory: "Private notes",
+          groupName: "Ops",
+          threshold: 1,
+          windowMinutes: 10,
+          threadId: null,
+          source: "events",
+        };
+        yield* Bots.withStore(tmp, (store) => store.create(profile));
+        yield* Bots.withStore(tmp, (store) => store.setPinned("Review", true));
+        const pinnedAt = yield* Bots.withStore(tmp, (store) =>
+          store.get("Review").pipe(Effect.map((bot) => bot.pinnedAt)),
+        );
+        assert.ok(pinnedAt !== null);
+        const updates = yield* BotPanel.subscribe(tmp).pipe(
+          Stream.tap((rows) =>
+            rows[0]?.openCases === 0
+              ? Bots.withStore(tmp, (store) =>
+                  store.signal({ name: "Review", source: "events", episode: "test", event: "1" }),
+                )
+              : Effect.void,
+          ),
+          Stream.take(2),
+          Stream.runCollect,
+          Effect.timeout("8 seconds"),
+        );
+        assert.deepEqual(
+          Array.from(updates),
+          [0, 1].map((openCases) => [
+            {
+              name: "Review",
+              groupName: "Ops",
+              pinnedAt,
+              openCases,
+              trigger: { source: "events", threshold: 1, windowMinutes: 10 },
+              dedicated: false,
+              paused: false,
+              threadId: null,
+            },
+          ]),
+        );
+      }).pipe(Effect.provide(makeLaunchFixture({ workspaceRoot: repo }).layer)),
+    ),
+);
+
+it.live(
+  "a dedicated bot starts in Auto with an empty thread and changes only that thread's tools",
+  () =>
+    withGitRepo("bot-launch-", ({ tmp, repo }) =>
+      Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const name = "Review";
+        const profile = {
+          name,
+          goal: "Summarize changes",
+          groupName: "Team",
+          memory: "Use Spanish",
+          threadId: null,
+          threshold: 1,
+          windowMinutes: 10,
+          source: null,
+        };
+        const context = yield* Bots.makeThreadContext(tmp);
+        assert.equal(yield* context("missing"), "");
+        yield* BotPanel.manage(tmp, { action: "create", profile });
+        const result = yield* BotPanel.manage(tmp, {
+          action: "startThread",
+          name,
+          modelSelection,
+        });
+        const threadId = result.bots[0]?.threadId;
+        assert.isDefined(threadId);
+        assert.isNotNull(threadId);
+        assert.isTrue(result.bots[0]?.dedicated);
+        const original = yield* threads.getThreadProjection(threadId!);
+        assert.equal(original.thread.runtimeMode, "auto");
+        assert.isEmpty(original.runs);
+        assert.equal(original.thread.worktreePath, repo);
+        const retry = yield* Effect.exit(
+          BotPanel.manage(tmp, { action: "startThread", name, modelSelection }),
+        );
+        assert.isTrue(Exit.isFailure(retry));
+        assert.equal((yield* BotPanel.manage(tmp, { action: "list" })).bots[0]?.threadId, threadId);
+        assert.include(yield* context(threadId!), "Use Spanish");
+        assert.equal(yield* context("different"), "");
+        const tools = { action: "tools", name, threadId: threadId! } as const;
+        yield* BotPanel.manage(tmp, {
+          ...tools,
+          change: { section: "skills", name: "review", enabled: false },
+        });
+        yield* BotPanel.manage(tmp, {
+          ...tools,
+          change: { section: "mcpServers", name: "reports", enabled: false },
+        });
+        const changed = yield* BotPanel.manage(tmp, tools);
+        assert.deepEqual(changed.toolOverrides, {
+          skills: { review: false },
+          mcpServers: { reports: false },
+        });
+        yield* BotPanel.manage(tmp, {
+          ...tools,
+          change: { section: "skills", name: "review", enabled: null },
+        });
+        assert.isUndefined((yield* BotPanel.manage(tmp, tools)).toolOverrides?.skills?.review);
+        yield* BotPanel.manage(tmp, {
+          action: "configure",
+          profile: { ...profile, threadId: threadId!, memory: "Keep it short" },
+        });
+        assert.include(yield* context(threadId!), "Keep it short");
+        yield* BotPanel.manage(tmp, { action: "configure", profile });
+        assert.equal(yield* context(threadId!), "");
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(BotPanel.manage(tmp, tools))));
+      }).pipe(Effect.provide(makeLaunchFixture({ workspaceRoot: tmp, botFolder: repo }).layer)),
+    ),
+);
 
 it.live("bounds concurrent first launches to one thread per command and replays idempotently", () =>
   withGitRepo("launch-concurrent-", ({ repo }) =>

@@ -1,4 +1,5 @@
 import {
+  BOT_PROJECT_ID,
   CommandId,
   type OrchestrationProjectShell,
   PROJECT_TRACKED_FOLDERS_MAX,
@@ -682,6 +683,16 @@ export const make = Effect.gen(function* () {
         return yield* new ProjectNotFoundError({ projectId: input.projectId });
       }
       const previousRoot = existing.value.workspaceRoot;
+      if (
+        input.projectId === BOT_PROJECT_ID &&
+        (input.archived ||
+          (input.workspaceRoot !== undefined && input.workspaceRoot !== previousRoot))
+      ) {
+        return yield* new ProjectInvalidError({
+          projectId: input.projectId,
+          detail: "The internal bot workspace cannot be moved or archived.",
+        });
+      }
       if (input.workspaceRoot !== undefined && input.workspaceRoot !== previousRoot) {
         yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
       }
@@ -922,6 +933,11 @@ export const make = Effect.gen(function* () {
   const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
     function* (input) {
       const { projectId } = input;
+      if (projectId === BOT_PROJECT_ID)
+        return yield* new ProjectInvalidError({
+          projectId,
+          detail: "Manage individual bots from the Bots panel.",
+        });
       // Read deleted rows so retries replay receipts and other command ids fail as not found.
       const existing = yield* readRow(projectId, { includeDeleted: true });
       if (Option.isNone(existing)) {

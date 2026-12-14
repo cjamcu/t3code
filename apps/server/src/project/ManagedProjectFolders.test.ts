@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  BOT_PROJECT_ID,
   CommandId,
   ProjectId,
   ThreadId,
@@ -192,6 +193,53 @@ it.effect("waits out timed-out Git checks until Git answers", () =>
       { vcsProcess: slowAtStartup },
     );
   }),
+);
+
+it.effect(
+  "shares one internal bot project but allocates separate folders for each conversation",
+  () =>
+    withScratch(({ baseDir }) =>
+      Effect.gen(function* () {
+        const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
+        const projects = yield* ProjectService.ProjectService;
+        const path = yield* Path.Path;
+        const results = yield* Effect.all([folders.ensureBotProject, folders.ensureBotProject], {
+          concurrency: "unbounded",
+        });
+        assert.deepEqual(results, [{ projectId: BOT_PROJECT_ID }, { projectId: BOT_PROJECT_ID }]);
+        assert.equal(
+          (yield* Effect.flip(
+            projects.delete({
+              commandId: CommandId.make("delete-managed"),
+              projectId: BOT_PROJECT_ID,
+              force: true,
+            }),
+          ))._tag,
+          "ProjectInvalidError",
+        );
+        const scratch = yield* folders.ensureScratchProject;
+        assert.notEqual(scratch.projectId, BOT_PROJECT_ID);
+        const snapshot = yield* projects.snapshot;
+        assert.lengthOf(
+          snapshot.projects.filter((project) => project.id === BOT_PROJECT_ID),
+          1,
+        );
+        const folder = (id: string) =>
+          folders
+            .folderForThread({
+              threadId: ThreadId.make(id),
+              projectId: BOT_PROJECT_ID,
+              text: "Reports",
+            })
+            .pipe(Effect.map(Option.getOrThrow));
+        const first = yield* folder("bot-1");
+        const second = yield* folder("bot-2");
+        assert.notEqual(first, second);
+        assert.equal(path.dirname(first), path.join(baseDir, "bot-workspaces"));
+        assert.equal(path.dirname(first), path.dirname(second));
+        assert.isFalse(yield* folders.isScratchProject(BOT_PROJECT_ID));
+      }),
+    ),
 );
 
 it.effect("creates one Scratch project, even for concurrent first requests", () =>

@@ -237,7 +237,9 @@ import {
 } from "../previewMiniPlayerStore";
 import { threadPullRequestPanelTarget } from "./pullRequest/pullRequestDetail.logic";
 import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
-import { GuestPendingMessages } from "./chat/GuestShareControls";
+import { botDirectoriesAtom } from "./bots/BotSidebar";
+import { BotChatHeader } from "./bots/BotChat";
+import { GuestShareIndicator, GuestPendingMessages } from "./chat/GuestShareControls";
 import {
   ThreadHandoffFollower,
   threadHandoffSendBlockReason,
@@ -1025,14 +1027,19 @@ export default function ChatView(props: ChatViewProps) {
   const serverThreadProviders = serverThread
     ? (providersByEnvironment.get(serverThread.environmentId) ?? [])
     : [];
+  const chatBot = useAtomValue(botDirectoriesAtom, ({ dedicated }) =>
+    isServerThread ? dedicated.get(routeThreadKey) : undefined,
+  );
   const serverThreadModelSelection = serverThread
-    ? resolveUnstartedThreadModelSelection(serverThread, serverThreadProviders, () =>
-        resolveProjectDefaultProviderModelSelection(
-          serverThreadProviders.filter((provider) => provider.installed),
-          settings,
-          serverThread.projectId,
-        ),
-      )
+    ? chatBot
+      ? serverThread.modelSelection
+      : resolveUnstartedThreadModelSelection(serverThread, serverThreadProviders, () =>
+          resolveProjectDefaultProviderModelSelection(
+            serverThreadProviders.filter((provider) => provider.installed),
+            settings,
+            serverThread.projectId,
+          ),
+        )
     : null;
   const activeThread =
     serverThread && serverThreadModelSelection
@@ -1275,6 +1282,7 @@ export default function ChatView(props: ChatViewProps) {
   })();
   const activeThreadRef = useActiveThreadRef(activeThread);
   const activeThreadKey = activeThreadRef ? scopedThreadKey(activeThreadRef) : null;
+
   const activeEnvironmentServerBrowser = useEnvironmentSupportsServerBrowser(
     activeThreadRef?.environmentId ?? null,
   );
@@ -1565,10 +1573,12 @@ export default function ChatView(props: ChatViewProps) {
       : providersByEnvironment.get(providerEnvironmentId)) ?? EMPTY_PROVIDERS,
     gitCwd,
   );
-  const composerModelSelectionApplies = draftModelSelectionApplies(
-    { modelSelectionExplicit: composerModelSelectionExplicit },
-    threadHasStarted(activeThread),
-  );
+  const composerModelSelectionApplies =
+    !chatBot &&
+    draftModelSelectionApplies(
+      { modelSelectionExplicit: composerModelSelectionExplicit },
+      threadHasStarted(activeThread),
+    );
   const selectedProviderByThreadId = composerModelSelectionApplies ? composerActiveProvider : null;
   const threadProvider =
     activeThread?.modelSelection.instanceId ??
@@ -1642,13 +1652,17 @@ export default function ChatView(props: ChatViewProps) {
   );
   const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
   const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({
-    entries: providerInstanceEntries,
-    candidateInstanceIds: [
-      selectedProviderByThreadId,
-      activeRuntime?.providerInstanceId,
-      activeThreadModelInstanceId,
-      activeProjectDefaultModelSelection?.instanceId,
-    ],
+    entries: chatBot
+      ? providerInstanceEntries.filter((entry) => entry.instanceId === activeThreadModelInstanceId)
+      : providerInstanceEntries,
+    candidateInstanceIds: chatBot
+      ? [activeThreadModelInstanceId]
+      : [
+          selectedProviderByThreadId,
+          activeRuntime?.providerInstanceId,
+          activeThreadModelInstanceId,
+          activeProjectDefaultModelSelection?.instanceId,
+        ],
     lockedProvider,
     lockedInstanceId: activeRuntime?.providerInstanceId ?? activeThreadModelInstanceId,
   });
@@ -2159,6 +2173,7 @@ export default function ChatView(props: ChatViewProps) {
         );
   const showComposerContextStrip =
     !embedded &&
+    !chatBot &&
     shouldShowComposerContextStrip({
       isDraftHeroState,
       persistInActiveThreads: settings.persistComposerContextStrip,
@@ -3951,6 +3966,9 @@ export default function ChatView(props: ChatViewProps) {
     />
   ) : null;
   const panelToggleControlProps = {
+    botChat: !!chatBot,
+    showTerminalControl: !chatBot || terminalUiState.terminalOpen,
+    showRightPanelControl: !chatBot || rightPanelOpen,
     terminalAvailable: activeProject !== null,
     terminalOpen: terminalUiState.terminalOpen,
     terminalShortcutLabel: shortcutLabelForCommand(keybindings, "terminal.toggle"),
@@ -4052,27 +4070,36 @@ export default function ChatView(props: ChatViewProps) {
             ) : null}
             {!rightPanelControlsAtRoot && !rightPanelControlsInPanel ? panelLayoutControls : null}
             {inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
-            <ChatHeader
-              activeThreadEnvironmentId={activeThread.environmentId}
-              activeThreadId={activeThread.id}
-              isServerThread={isServerThread}
-              activeThreadTitle={activeThread.title}
-              activeThreadLinkOrigin={
-                activeThreadShell?.linkOrigin == null
-                  ? null
-                  : (delegatedFromEnvironment?.label ?? activeThreadShell.linkOrigin.label)
-              }
-              activeProject={activeProject ?? null}
-              parentThreadLink={headerParentThreadLink}
-              onOpenThread={onOpenRelatedThreadStable}
-              rightPanelOpen={inlineRightPanelOwnsTitleBar}
-              // A pop-out is pinned to its thread, so its project is a label there.
-              {...(poppedOut ? {} : { onNewThreadInProject: handleNewThreadInActiveProjectStable })}
-              {...(activeDraftLogicalProjectKey
-                ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
-                : {})}
-              {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
-            />
+            {chatBot && activeThreadRef ? (
+              <div className="flex min-w-0 flex-1 items-center gap-2 pe-12">
+                <BotChatHeader bot={chatBot} environmentId={activeThreadRef.environmentId} />
+                <GuestShareIndicator threadRef={activeThreadRef} />
+              </div>
+            ) : (
+              <ChatHeader
+                activeThreadEnvironmentId={activeThread.environmentId}
+                activeThreadId={activeThread.id}
+                isServerThread={isServerThread}
+                activeThreadTitle={activeThread.title}
+                activeThreadLinkOrigin={
+                  activeThreadShell?.linkOrigin == null
+                    ? null
+                    : (delegatedFromEnvironment?.label ?? activeThreadShell.linkOrigin.label)
+                }
+                activeProject={activeProject ?? null}
+                parentThreadLink={headerParentThreadLink}
+                onOpenThread={onOpenRelatedThreadStable}
+                rightPanelOpen={inlineRightPanelOwnsTitleBar}
+                // A pop-out is pinned to its thread, so its project is a label there.
+                {...(poppedOut
+                  ? {}
+                  : { onNewThreadInProject: handleNewThreadInActiveProjectStable })}
+                {...(activeDraftLogicalProjectKey
+                  ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
+                  : {})}
+                {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              />
+            )}
           </header>
         )}
 
@@ -4234,6 +4261,7 @@ export default function ChatView(props: ChatViewProps) {
                   onIsAtEndChange={onIsAtEndChangeStable}
                   onViewportAttach={attachTimelineViewport}
                   onFooterGrow={onTimelineFooterGrowStable}
+                  botName={chatBot?.name}
                   hideEmptyPlaceholder={isDraftHeroState || threadDetailLoading}
                   emptyPlaceholderInset={composerReservedHeight}
                   topFadeEnabled={!hasTimelineTopBanner}
@@ -4337,6 +4365,7 @@ export default function ChatView(props: ChatViewProps) {
                             ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
+                                botName={chatBot?.name}
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}
@@ -4623,6 +4652,7 @@ export default function ChatView(props: ChatViewProps) {
                 />
 
                 <ThreadDetailsPanel
+                  bot={chatBot}
                   anchor={threadPanelPopoverAnchorRef}
                   handle={threadPanelPopoverHandle}
                   forceNewWorktree={multipleModelSelections !== null}

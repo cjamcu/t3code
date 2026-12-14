@@ -21,6 +21,7 @@ import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 import { vi } from "vite-plus/test";
 
+import { botCommand } from "./bot.ts";
 import * as McpBridge from "../mcp/AcpMcpStdioBridge.ts";
 import {
   makePersistedServerRuntimeState,
@@ -902,4 +903,90 @@ it.live("resolves a path inside a git worktree of the project's repository to th
     yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
     assert.deepStrictEqual(yield* resolveFrom([sample], path.join(worktree, "pkg")), sample);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "a bot never answers a pending question and retries the same queued request across CLI invocations",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped();
+      yield* persistServerRuntimeState({
+        path: path.join(baseDir, "userdata", "server-runtime.json"),
+        state: yield* makePersistedServerRuntimeState({
+          config: { host: "127.0.0.1", devUrl: undefined },
+          port: 3773,
+        }),
+      });
+      const sends: Array<Readonly<Record<string, unknown>>> = [];
+      using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
+        Effect.succeed({
+          call: (tool, args) => {
+            if (tool !== "t3_thread_send") return Effect.die(`unexpected ${tool} call`);
+            sends.push(args);
+            if (sends.length === 1)
+              return Effect.succeed({
+                isError: true,
+                content: [{ type: "text", text: "Thread is waiting on a question." }],
+              });
+            return Effect.succeed({
+              structuredContent: {
+                threadId,
+                runId,
+                messageId: "msg-1",
+                status: "queued",
+                delivery: "queued",
+              },
+            });
+          },
+        }),
+      );
+      const run = (...args: string[]) =>
+        Command.runWith(botCommand, { version: "0.0.0" })([...args, "--base-dir", baseDir]);
+      yield* run("create", "triage", "--thread", threadId, "--goal", "Check status");
+      yield* run("signal", "triage", "incident", "--source", "feed", "--event", "ev1");
+      assert.equal(sends.length, 0);
+      yield* run("configure", "triage", "--source", "feed");
+      const submit = run("signal", "triage", "incident", "--source", "feed", "--event", "ev1");
+      assert.equal((yield* Effect.flip(submit))._tag, "ThreadToolFailedError");
+      yield* submit;
+      assert.equal(sends.length, 1);
+      yield* run("retry", "triage", "incident");
+      assert.equal(sends.length, 2);
+      assert.deepEqual(sends[1], sends[0]);
+      assert.equal(sends[0]?.mode, "queue");
+      assert.equal(sends[0]?.threadId, threadId);
+      assert.isString(sends[0]?.clientRequestId);
+      yield* run("inbox");
+      assert.include(String((yield* TestConsole.logLines).at(-1)), '"status":"sent"');
+      yield* run("pause", "triage");
+      yield* run("configure", "triage", "--group", "Ops", "--memory", "Short replies");
+      yield* run("send", "triage", "What changed?");
+      assert.equal(
+        sends[2]?.message,
+        "Check status\n\nSaved notes for triage:\nShort replies\n\nWhat changed?",
+      );
+      yield* run("configure", "triage", "--clear-group", "--clear-memory");
+      yield* run("list");
+      const profiles = String((yield* TestConsole.logLines).at(-1));
+      assert.notInclude(profiles, "Short replies");
+      assert.notInclude(profiles, "Ops");
+      yield* run("configure", "triage", "--unlink", "--clear-source");
+      assert.equal(
+        (yield* Effect.flip(run("send", "triage", "Anything else?")))._tag,
+        "ThreadUsageError",
+      );
+      assert.equal(sends.length, 3);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          NetService.layer,
+          ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+        ),
+      ),
+    ),
 );

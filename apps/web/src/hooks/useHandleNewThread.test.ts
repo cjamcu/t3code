@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { EnvironmentId, ProjectId, RuntimeMode } from "@t3tools/contracts";
+import {
+  BOT_PROJECT_ID,
+  type EnvironmentId,
+  type ProjectId,
+  type RuntimeMode,
+} from "@t3tools/contracts";
 
 const testState = vi.hoisted(() => {
   type ProjectFile = { readonly defaultThreadEnvMode?: "local" | "worktree" } | null;
@@ -388,6 +393,11 @@ describe("default project selection", () => {
       createdAt: "2026-11-09T00:00:00.000Z",
       updatedAt: "2026-11-09T00:00:00.000Z",
     }));
+    const internal = { ...projects[0]!, id: BOT_PROJECT_ID };
+    expect(resolveDefaultProjectRef([internal], [], null)).toBeNull();
+    expect(
+      resolveDefaultProjectRef([internal, ...projects], [], "first:" + BOT_PROJECT_ID),
+    ).toEqual({ environmentId: "first", projectId: "project" });
     expect(resolveDefaultProjectRef(projects, [], "last-used:project")).toEqual({
       environmentId: "last-used",
       projectId: "project",

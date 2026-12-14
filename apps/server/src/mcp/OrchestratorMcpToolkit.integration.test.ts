@@ -52,16 +52,20 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as Bots from "../bots/Bots.ts";
+import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import * as BotPanel from "../bots/BotPanel.ts";
+import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 
-const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
-  Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
-  Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
-);
+const layerOrchestratorToolkit = Layer.merge(
+  McpHttpServer.layerOrchestratorToolkit,
+  McpHttpServer.layerBotToolkit,
+).pipe(Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})));
 
 /** A task delegated here always has a local child thread. */
 const localChild = (childThreadId: ThreadId | null): ThreadId => {
@@ -102,7 +106,7 @@ const delegatedTaskStatusTranscriptFile = new URL(
 );
 
 const readDelegatedTaskStatusTranscript = Effect.fn("readDelegatedTaskStatusTranscript")(
-  function* (followupResult: string) {
+  function* (followupResult: string, viaBot: boolean) {
     const fs = yield* FileSystem.FileSystem;
     const text = yield* fs.readFileString(NodeURL.fileURLToPath(delegatedTaskStatusTranscriptFile));
     // The recording names the parent, then the child, after the fixture's titles; this test's differ.
@@ -110,6 +114,16 @@ const readDelegatedTaskStatusTranscript = Effect.fn("readDelegatedTaskStatusTran
     const transcript = yield* decodeProviderReplayNdjson(
       text
         .replaceAll(queuedFollowupResult, followupResult)
+        .replace(
+          /\[T3 Code:[^\n]*?\\n\\nRemain active until the parent cancels this delegated task\./,
+          (message) =>
+            viaBot
+              ? "Bot: Review\\n" +
+                Bots.botRouting +
+                "\\nReview only.\\n\\nSaved notes for Review:\\nKeep it brief.\\n\\n" +
+                message
+              : message,
+        )
         .replace(
           /"name":"Replay fixture: delegated_task_status"/g,
           () => `"name":${JSON.stringify(threadNames.shift())}`,
@@ -153,7 +167,7 @@ function makeProviderSnapshot(input: {
       },
     ],
     slashCommands: [],
-    skills: [],
+    skills: [{ name: "summary", path: "/skills/summary/SKILL.md", enabled: true }],
   };
 }
 
@@ -210,15 +224,20 @@ const layerUnusedScheduledTaskStub = Layer.succeed(
 
 describe("orchestrator MCP toolkit", () => {
   it.live.each([
+    { label: "bot", result: queuedFollowupResult, latestSummary: queuedFollowupResult },
     { label: "distinct", result: queuedFollowupResult, latestSummary: queuedFollowupResult },
     { label: "long", result: longFollowupResult, latestSummary: longFollowupResult },
-  ])("reports $label child results", ({ result, latestSummary }) =>
+  ])("reports $label child results", ({ label, result, latestSummary }) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("delegated-task-status");
-      const rawTranscript = yield* readDelegatedTaskStatusTranscript(result);
+      const rawTranscript = yield* readDelegatedTaskStatusTranscript(result, label === "bot");
       const transcript = yield* CodexOrchestratorReplayHarness.decodeTranscript(
         materializeReplayTranscriptWorkspace(rawTranscript, cwd),
       );
+      const serverConfigLayer = Layer.effect(
+        ServerConfig.ServerConfig,
+        ProviderReplayHarness.makeReplayServerConfig("mcp-tools").pipe(Effect.orDie),
+      ).pipe(Layer.provide(NodeServices.layer));
       const layerOrchestrator = ProviderReplayHarness.layerProviderReplay(
         {
           name: "delegated-task-status/codex",
@@ -229,6 +248,7 @@ describe("orchestrator MCP toolkit", () => {
         CodexOrchestratorReplayHarness,
         // The transcript ends before the parent's wake, so wakes are dropped.
         {
+          serverConfigLayer,
           continuationRequests: Layer.succeed(
             ProviderContinuationRequests.ProviderContinuationRequests,
             { offer: () => Effect.void, take: Effect.never },
@@ -266,14 +286,61 @@ describe("orchestrator MCP toolkit", () => {
           ),
         ),
       );
+      const provider = makeProviderSnapshot({
+        instanceId: codexInstanceId,
+        driver: ProviderDriverKind.make("codex"),
+        model: codexModel,
+      });
+      const reviewSelection = { instanceId: codexInstanceId, model: "review-model" };
       const layerProviderRegistry = ProviderRegistryMock.layer([
-        makeProviderSnapshot({
-          instanceId: codexInstanceId,
-          driver: ProviderDriverKind.make("codex"),
-          model: codexModel,
-        }),
+        {
+          ...provider,
+          models: [
+            ...provider.models,
+            { slug: reviewSelection.model, name: "Review", isCustom: false, capabilities: null },
+          ],
+        },
       ]);
+      const launches: ThreadLaunchService.ThreadLaunchInput[] = [];
+      const launchLayer = Layer.unwrap(
+        Effect.gen(function* () {
+          const host = yield* Orchestrator.OrchestratorV2;
+          return Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            launch: (input) =>
+              Effect.gen(function* () {
+                launches.push(input);
+                const threadId = ThreadId.make(input.commandId);
+                yield* host.dispatch({
+                  type: "thread.create",
+                  threadId,
+                  commandId: input.commandId,
+                  projectId: input.projectId,
+                  createdBy: input.createdBy,
+                  creationSource: input.creationSource,
+                  title: input.title,
+                  modelSelection: input.modelSelection,
+                  runtimeMode: input.runtimeMode,
+                  interactionMode: input.interactionMode,
+                  branch: null,
+                  worktreePath: cwd,
+                });
+                return {
+                  threadId,
+                  projection: yield* host.getThreadProjection(threadId),
+                  resumed: false,
+                };
+              }).pipe(Effect.orDie),
+          });
+        }),
+      );
       const layerTest = layerOrchestratorToolkit.pipe(
+        Layer.provideMerge(
+          Layer.mock(ManagedProjectFolders)({
+            namedProjectsRoot: cwd,
+            ensureBotProject: Effect.succeed({ projectId }),
+          }),
+        ),
+        Layer.provideMerge(launchLayer),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provideMerge(layerOrchestration),
         Layer.provide(
@@ -303,7 +370,8 @@ describe("orchestrator MCP toolkit", () => {
             HandoffTestkit.layerUnused,
           ),
         ),
-        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provideMerge(serverConfigLayer),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       );
 
       yield* Effect.gen(function* () {
@@ -375,6 +443,27 @@ describe("orchestrator MCP toolkit", () => {
               Effect.provideService(McpSchema.McpServerClient, client),
             );
 
+        if (label === "distinct") {
+          // Reverse direction: the caller is a bot contacting an ordinary T3 thread.
+          const config = yield* ServerConfig.ServerConfig;
+          yield* Bots.withStore(config.stateDir, (store) =>
+            Effect.gen(function* () {
+              yield* store.create({
+                name: "Manager",
+                goal: "Coordinate",
+                threshold: 1,
+                windowMinutes: 10,
+                source: null,
+                threadId: null,
+              });
+              yield* store.bindDedicated(
+                "Manager",
+                yield* store.launchKey("Manager"),
+                parentThreadId,
+              );
+            }),
+          );
+        }
         const delegationStartSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
         const delegatedCall = yield* invoke("delegate_task", {
           task: delegatedPrompt,
@@ -436,6 +525,253 @@ describe("orchestrator MCP toolkit", () => {
         const followupStartSequence = yield* orchestrator.getThreadEventSequence(
           localChild(delegated.childThreadId),
         );
+        if (label === "bot") {
+          const config = yield* ServerConfig.ServerConfig;
+          const profile = {
+            name: "Review",
+            goal: "Review only.",
+            groupName: "Research",
+            memory: "Keep it brief.",
+            threshold: 1,
+            windowMinutes: 10,
+            source: null,
+            threadId: localChild(delegated.childThreadId),
+          };
+          yield* BotPanel.manage(config.stateDir, {
+            action: "create",
+            profile: { ...profile, threadId: null },
+          });
+          yield* Bots.withStore(config.stateDir, (store) =>
+            Effect.gen(function* () {
+              const key = yield* store.launchKey(profile.name);
+              yield* store.bindDedicated(profile.name, key, profile.threadId);
+            }),
+          );
+          yield* BotPanel.manage(config.stateDir, {
+            action: "create",
+            profile: { ...profile, name: "Private", threadId: null },
+          });
+          yield* BotPanel.manage(config.stateDir, {
+            action: "create",
+            profile: { ...profile, name: "Self", threadId: parentThreadId },
+          });
+          const create = {
+            name: "Docs",
+            modelSelection: reviewSelection,
+            goal: "Review docs",
+            group: "Writing",
+            memory: "Be concise",
+            source: "docs.changed",
+            threshold: 2,
+          };
+          expect(
+            (yield* invoke("t3_bot_create", { name: "Invalid", goal: "Review", threshold: 2 }))
+              .isError,
+          ).toBe(true);
+          expect(
+            (yield* invoke("t3_bot_create", {
+              ...create,
+              modelSelection: { ...reviewSelection, model: "unknown" },
+            })).isError,
+          ).toBe(true);
+          const made = yield* invoke("t3_bot_create", create);
+          expect(made.structuredContent).toEqual({
+            name: "Docs",
+            group: "Writing",
+            modelSelection: reviewSelection,
+            runtimeMode: "auto",
+            threadId: expect.any(String),
+          });
+          expect((yield* invoke("t3_bot_create", { ...create, goal: "Replace" })).isError).toBe(
+            true,
+          );
+          expect(launches).toHaveLength(1);
+          expect(launches[0]).toMatchObject({
+            createdBy: "agent",
+            creationSource: "mcp",
+            modelSelection: reviewSelection,
+            runtimeMode: "auto",
+          });
+          expect(launches[0]?.initialMessage).toBeUndefined();
+          const created = yield* Bots.withStore(config.stateDir, (store) => store.get("Docs"));
+          expect(created).toMatchObject({
+            goal: "Review docs",
+            memory: "Be concise",
+            threshold: 2,
+            windowMinutes: 10,
+          });
+          expect((yield* invoke("t3_bot_list", { group: "Writing" })).structuredContent).toEqual({
+            bots: [
+              {
+                name: "Docs",
+                group: "Writing",
+                threadId: created.threadId,
+                pinned: false,
+                paused: false,
+              },
+            ],
+          });
+          const docs = { name: "Docs", threadId: created.threadId };
+          expect((yield* invoke("t3_bot_get", { name: "Docs" })).structuredContent).toMatchObject({
+            modelSelection: reviewSelection,
+          });
+          expect(
+            (yield* invoke("t3_bot_update", {
+              ...docs,
+              modelSelection: { ...reviewSelection, model: "unknown" },
+            })).isError,
+          ).toBe(true);
+          expect(
+            (yield* invoke("t3_bot_update", { ...docs, modelSelection: codexSelection }))
+              .structuredContent,
+          ).toMatchObject({ ...docs, modelSelection: codexSelection });
+          expect((yield* invoke("t3_bot_get", { name: "Docs" })).structuredContent).toMatchObject({
+            modelSelection: codexSelection,
+          });
+          yield* BotPanel.manage(config.stateDir, {
+            action: "model",
+            name: "Docs",
+            threadId: ThreadId.make(created.threadId!),
+            modelSelection: reviewSelection,
+          });
+          expect((yield* invoke("t3_bot_get", { name: "Docs" })).structuredContent).toMatchObject({
+            modelSelection: reviewSelection,
+          });
+          const edited = yield* invoke("t3_bot_update", {
+            ...docs,
+            group: "Editorial",
+            goal: "Proofread",
+            paused: true,
+          });
+          expect(edited.structuredContent).toEqual({ ...docs, paused: true, pinned: false });
+          expect(
+            (yield* invoke("t3_bot_update", { ...docs, pinned: true })).structuredContent,
+          ).toEqual({ ...docs, pinned: true, paused: true });
+          const pinned = yield* BotPanel.manage(config.stateDir, { action: "list" });
+          expect(pinned.bots.find((b) => b.name === "Docs")?.pinnedAt).toEqual(expect.any(Number));
+          yield* BotPanel.manage(config.stateDir, { action: "pin", name: "Docs", pinned: false });
+          expect((yield* invoke("t3_bot_get", { name: "Docs" })).structuredContent).toMatchObject({
+            pinned: false,
+          });
+          expect(
+            (yield* invoke("t3_bot_get", { name: "Docs" })).structuredContent,
+          ).not.toHaveProperty("memory");
+          expect(
+            (yield* invoke("t3_bot_get", { name: "Docs", includeMemory: true })).structuredContent,
+          ).toMatchObject({
+            ...docs,
+            goal: "Proofread",
+            group: "Editorial",
+            memory: "Be concise",
+            paused: true,
+            source: "docs.changed",
+            threshold: 2,
+          });
+          expect(
+            (yield* invoke("t3_bot_update", {
+              ...docs,
+              paused: false,
+              clear: ["memory", "group", "source"],
+            })).structuredContent,
+          ).toMatchObject({ paused: false });
+          expect(
+            (yield* invoke("t3_bot_get", { name: "Docs", includeMemory: true })).structuredContent,
+          ).toMatchObject({ memory: null, group: null, source: null });
+          const tool = { ...docs, section: "skills", tool: "summary" };
+          expect(
+            (yield* invoke("t3_bot_tools", { ...tool, tool: "missing", enabled: true })).isError,
+          ).toBe(true);
+          expect(
+            (yield* invoke("t3_bot_get", { name: "Docs", includeTools: true })).structuredContent,
+          ).toMatchObject({ tools: { skills: [{ name: "summary", enabled: true }] } });
+          expect(
+            (yield* invoke("t3_bot_tools", { ...tool, enabled: false })).structuredContent,
+          ).toMatchObject({ toolOverrides: { skills: { summary: false } } });
+          expect(
+            (yield* invoke("t3_bot_tools", { ...tool, enabled: null })).structuredContent,
+          ).toEqual({ toolOverrides: { skills: {} } });
+          const inbox = { name: "Intake", threadId: null };
+          expect(
+            (yield* invoke("t3_bot_create", {
+              name: "Intake",
+              goal: "Collect",
+              source: "issue",
+              inboxOnly: true,
+              modelSelection: codexSelection,
+            })).structuredContent,
+          ).toMatchObject(inbox);
+          expect(
+            (yield* invoke("t3_bot_list", { all: true, name: "Intake" })).structuredContent,
+          ).toEqual({ bots: [{ ...inbox, pinned: false, paused: false }] });
+          expect((yield* invoke("t3_bot_get", { name: "Intake" })).structuredContent).toMatchObject(
+            { modelSelection: codexSelection },
+          );
+          expect(
+            (yield* invoke("t3_bot_update", { ...inbox, modelSelection: reviewSelection }))
+              .structuredContent,
+          ).toMatchObject({ modelSelection: reviewSelection });
+          const episode = { ...inbox, episode: "issue.1" };
+          const signal = { ...episode, action: "signal", source: "issue", event: "event.1" };
+          expect((yield* invoke("t3_bot_case", signal)).structuredContent).toEqual({
+            status: "ready",
+            count: 1,
+          });
+          expect((yield* invoke("t3_bot_case", signal)).structuredContent).toEqual({
+            status: "open",
+          });
+          expect((yield* invoke("t3_bot_get", { name: "Intake" })).structuredContent).toMatchObject(
+            { cases: [{ episode: "issue.1", status: "ready" }] },
+          );
+          expect(
+            (yield* invoke("t3_bot_case", { ...episode, action: "resolve" })).structuredContent,
+          ).toEqual({ status: "closed" });
+          expect((yield* invoke("t3_bot_case", { ...episode, action: "retry" })).isError).toBe(
+            true,
+          );
+          expect(
+            (yield* invoke("t3_bot_start", { name: "Intake" })).structuredContent,
+          ).toMatchObject({
+            threadId: expect.any(String),
+            runtimeMode: "auto",
+            modelSelection: reviewSelection,
+          });
+          expect((yield* invoke("t3_bot_delete", inbox)).isError).toBe(true);
+          expect((yield* invoke("t3_bot_update", { ...inbox, paused: true })).isError).toBe(true);
+          expect((yield* invoke("t3_bot_delete", docs)).structuredContent).toEqual({
+            deleted: "Docs",
+          });
+          expect((yield* invoke("t3_bot_get", { name: "Docs" })).isError).toBe(true);
+          expect(
+            (yield* orchestrator.getThreadProjection(ThreadId.make(created.threadId!))).thread
+              .title,
+          ).toBe("Docs");
+          const other = yield* invoke("t3_bot_list", { group: "Other" });
+          expect(other.structuredContent).toEqual({ bots: [] });
+          const listed = yield* invoke("t3_bot_list", { group: "Research" });
+          expect(listed.structuredContent).toEqual({
+            bots: [
+              {
+                name: profile.name,
+                group: "Research",
+                threadId: profile.threadId,
+                pinned: false,
+                paused: false,
+              },
+            ],
+          });
+          const self = yield* invoke("t3_bot_send", {
+            name: "Self",
+            threadId: parentThreadId,
+            message: "Loop",
+          });
+          expect(self.isError).toBe(true);
+          const mismatch = yield* invoke("t3_bot_send", {
+            name: "Self",
+            threadId: profile.threadId,
+            message: "Wrong destination",
+          });
+          expect(mismatch.isError).toBe(true);
+        }
         const runningFollowupCall = yield* invoke("t3_thread_send", {
           threadId: localChild(delegated.childThreadId),
           message: cancellationPrompt,
@@ -464,12 +800,15 @@ describe("orchestrator MCP toolkit", () => {
             ),
           );
 
-        const queuedFollowupCall = yield* invoke("t3_thread_send", {
-          threadId: localChild(delegated.childThreadId),
-          message: queuedFollowupPrompt,
-          mode: "queue",
-          clientRequestId: "delegated-child-replay-queued-1",
-        });
+        const queuedFollowupCall = yield* invoke(
+          label === "bot" ? "t3_bot_send" : "t3_thread_send",
+          {
+            threadId: localChild(delegated.childThreadId),
+            message: queuedFollowupPrompt,
+            ...(label === "bot" ? { name: "Review" } : { mode: "queue" }),
+            clientRequestId: "delegated-child-replay-queued-1",
+          },
+        );
         const queuedFollowup = yield* decodeThreadSendResult(
           queuedFollowupCall.structuredContent,
         ).pipe(Effect.orDie);
@@ -557,7 +896,8 @@ describe("orchestrator MCP toolkit", () => {
               (stored) =>
                 stored.event.type === "run.updated" &&
                 stored.event.payload.id === queuedFollowup.runId &&
-                stored.event.payload.status === "completed",
+                (stored.event.payload.status === "completed" ||
+                  stored.event.payload.status === "failed"),
             ),
             Stream.runHead,
             Effect.flatMap(
@@ -784,6 +1124,37 @@ describe("orchestrator MCP toolkit", () => {
           nextTextOffset = nextPage.items[0]?.nextTextOffset ?? null;
         }
         expect(text).toBe(result);
+        if (label === "bot" || label === "distinct") {
+          const reply = yield* invoke("t3_bot_reply", {
+            threadId: delegated.childThreadId,
+            runId: queuedFollowup.runId,
+          });
+          expect(reply.structuredContent).toEqual({
+            ...expectedWait,
+            answer: result,
+            truncated: false,
+          });
+          const short = yield* invoke("t3_bot_reply", {
+            threadId: delegated.childThreadId,
+            runId: queuedFollowup.runId,
+            maxChars: 6,
+          });
+          expect(short.structuredContent).toMatchObject({
+            answer: result.slice(0, 6),
+            truncated: true,
+          });
+          const earlier = yield* invoke("t3_bot_reply", {
+            threadId: delegated.childThreadId,
+            runId: delegated.childRunId,
+          });
+          expect(earlier.structuredContent).toMatchObject({ answer: delegatedResult });
+          const unrelated = yield* invoke(
+            "t3_bot_reply",
+            { threadId: delegated.childThreadId, runId: queuedFollowup.runId },
+            { ...invocation, thread: undefined },
+          ).pipe(Effect.flip);
+          expect(unrelated.message).toContain("not found");
+        }
         // The acknowledgement reads the task and its spawning run by id, not the parent's history.
         expect(acknowledgementReads.length).toBeGreaterThan(0);
         expect(

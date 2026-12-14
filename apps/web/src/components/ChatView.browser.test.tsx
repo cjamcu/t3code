@@ -4,6 +4,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   ThreadId,
   WS_METHODS,
+  type BotPanelInput,
   type OrchestrationV2ThreadLaunchInput,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
@@ -14,6 +15,8 @@ import * as Stream from "effect/Stream";
 import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { serverEnvironment } from "~/state/server";
 import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
@@ -1015,4 +1018,166 @@ it("a delegated thread names its source by the environment's current name in bot
   await expect
     .element(page.getByText(/^From /), { timeout: 5_000 })
     .toHaveTextContent("From Render scenarios");
+});
+
+it("opens only this bot's routines and event rule in place of the project controls", async () => {
+  // Drafts from other app mounts would also count as threads in the sidebar.
+  const previousDrafts = useComposerDraftStore.getState();
+  using _drafts = {
+    [Symbol.dispose]: () => useComposerDraftStore.setState(previousDrafts, true),
+  };
+  useComposerDraftStore.setState(useComposerDraftStore.getInitialState(), true);
+  const thread = { ...threadWithHistory("bot-support", 0), runtimeMode: "auto" as const };
+  const bot = {
+    name: "Soporte",
+    groupName: "ATColombia",
+    threadId: thread.id,
+    dedicated: true,
+    paused: true,
+    openCases: 2,
+    trigger: { source: "pqr.created", threshold: 1, windowMinutes: 10 },
+  };
+  const task = {
+    id: "daily",
+    title: "Queue review",
+    threadId: thread.id,
+    schedule: { type: "interval", everyMs: 1800000 },
+    enabled: true,
+    lastRunStatus: "never",
+    nextRunAt: null,
+  };
+  const others = ["Radar", "Resumen", "Agenda", "Publisher", "Monitor"].map((name, index) => ({
+    name,
+    groupName: null,
+    threadId: ThreadId.make("other-" + index),
+    dedicated: true,
+    paused: false,
+    openCases: 0,
+  }));
+  using _environment = installFakeEnvironment([
+    thread,
+    ...["Fix audio", "Playlists", "Playback", "Sign in", "Settings sync"].map((n) =>
+      threadWithHistory(n, 1),
+    ),
+  ]);
+  const target = { environmentId: ENVIRONMENT_ID, input: {} };
+  const pins: BotPanelInput[] = [];
+  let directory = [bot, ...others];
+  using _bots = answerRpc(WS_METHODS.botsSubscribe, () =>
+    Stream.make(directory).pipe(Stream.concat(Stream.never)),
+  );
+  using _profiles = answerRpc(WS_METHODS.botsManage, (input: BotPanelInput) => {
+    if (input.action === "pin") {
+      pins.push(input);
+      directory = [bot, ...others].map((entry) =>
+        entry.name === input.name && input.pinned ? { ...entry, pinnedAt: 100 } : entry,
+      );
+      appAtomRegistry.refresh(serverEnvironment.botsLive(target));
+    }
+    return Effect.succeed({
+      bots: [
+        {
+          ...bot,
+          goal: "Classify requests",
+          source: "pqr.created",
+          threshold: 1,
+          windowMinutes: 10,
+        },
+      ],
+      cases: [],
+    });
+  });
+  using _tasks = answerRpc(WS_METHODS.scheduledTasksSubscribe, () =>
+    Stream.make({
+      tasks: [
+        task,
+        { ...task, id: "other", threadId: "elsewhere", title: "Other conversation" },
+        { ...task, id: "detached", threadMode: "new_thread", title: "Detached" },
+      ],
+    }).pipe(Stream.concat(Stream.never)),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  // The environment's live subscriptions outlast individual app mounts in this suite.
+  appAtomRegistry.refresh(serverEnvironment.botsLive(target));
+  appAtomRegistry.refresh(serverEnvironment.scheduledTasksLive(target));
+  await page.viewport(1620, 850);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByTestId("composer-editor")).toBeVisible();
+
+  const calendar = page.getByRole("button", { name: "Bot routines and events" });
+  await expect.element(calendar).toBeVisible();
+  if (!document.querySelector("[data-thread-details-card]")) await userEvent.click(calendar);
+  await expect.element(page.getByText("Queue review")).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: /Event source.*Events paused/ }))
+    .toBeVisible();
+  await expect.element(page.getByText("Other conversation")).not.toBeInTheDocument();
+  await expect.element(page.getByText("Detached")).not.toBeInTheDocument();
+  await expect.element(page.getByText("Initialize Git")).not.toBeInTheDocument();
+  await expect.element(page.getByText("Message Soporte")).toBeVisible();
+  await expect.element(page.getByText("pqr.created")).toBeVisible();
+  expect(
+    document.querySelector(
+      "[data-chat-provider-model-picker], [data-composer-permissions-trigger]",
+    ),
+  ).toBeNull();
+  expect(document.querySelector("[data-chat-composer-footer]")?.textContent).not.toContain("Auto");
+
+  const filter = page.getByRole("group", { name: "Filter" });
+  for (const count of ["11", "6", "5"])
+    await expect.element(filter.getByText(count, { exact: true })).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Monitor", exact: true }))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByText("Thread Fix audio", { exact: true })).toBeVisible();
+  const preview = () =>
+    Array.from(document.querySelectorAll('section[aria-label="Bots"] bdi'), (el) => el.textContent);
+  expect(preview()).toEqual(["Soporte", "Radar", "Resumen"]);
+  await userEvent.click(page.getByRole("button", { name: "Pin Radar", exact: true }));
+  await expect
+    .element(page.getByRole("button", { name: "Unpin Radar", exact: true }))
+    .toBeVisible();
+  expect(pins.at(-1)).toEqual({ action: "pin", name: "Radar", pinned: true });
+  expect(preview()).toEqual(["Radar", "Soporte", "Resumen"]);
+  await userEvent.click(page.getByRole("button", { name: "Unpin Radar", exact: true }));
+  await expect.element(page.getByRole("button", { name: "Pin Radar", exact: true })).toBeVisible();
+  expect(pins.at(-1)).toEqual({ action: "pin", name: "Radar", pinned: false });
+  expect(preview()).toEqual(["Soporte", "Radar", "Resumen"]);
+  await userEvent.click(filter.getByText("Bots", { exact: true }));
+  await expect.element(page.getByText("Thread Fix audio", { exact: true })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "Monitor", exact: true })).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "New thread", exact: true }))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "New bot", exact: true })).toBeVisible();
+  await expect.element(page.getByRole("combobox", { name: "Projects" })).not.toBeInTheDocument();
+  for (const { name } of [bot, ...others])
+    await expect.element(page.getByRole("button", { name, exact: true })).toBeVisible();
+  const search = page.getByRole("combobox", { name: "Search bots" });
+  await userEvent.fill(search, "Monitor");
+  await expect
+    .element(page.getByRole("button", { name: "Radar", exact: true }))
+    .not.toBeInTheDocument();
+  await userEvent.click(filter.getByText("Threads", { exact: true }));
+  await expect.element(page.getByText("Thread Fix audio", { exact: true })).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Soporte", exact: true }))
+    .not.toBeInTheDocument();
+  await expect
+    .element(page.getByRole("button", { name: "Monitor", exact: true }))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByText("Message Soporte")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Open Soporte", exact: true }));
+  await userEvent.click(page.getByRole("button", { name: "Edit", exact: true }));
+  await expect
+    .element(page.getByRole("button", { name: "Save changes", exact: true }))
+    .toBeVisible();
+  expect(document.querySelector("[data-chat-provider-model-picker]")?.textContent).toContain("5.4");
 });

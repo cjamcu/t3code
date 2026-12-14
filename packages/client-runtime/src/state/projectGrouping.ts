@@ -1,5 +1,6 @@
 import { scopedProjectKey, scopeProjectRef } from "../environment/scoped.ts";
 import {
+  BOT_PROJECT_ID,
   repositoryGroupingDisplayNameOf,
   repositoryGroupingKeyOf,
   type EnvironmentId,
@@ -480,8 +481,10 @@ export function buildProjectGroups<TProject extends EnvironmentProject>(
   },
   resolve: M = mFallback,
 ): ReadonlyArray<ProjectGroup<TProject>> {
+  // Retain the managed project for routing and history, outside project pickers.
+  const visibleProjects = input.projects.filter((project) => project.id !== BOT_PROJECT_ID);
   const resolvedPhysicalProjects = resolvePhysicalProjects(
-    input.projects,
+    visibleProjects,
     input.settings,
     input.groupScratchProjects ?? false,
   );
@@ -497,7 +500,7 @@ export function buildProjectGroups<TProject extends EnvironmentProject>(
 
   const projectRefsByLogicalKey = new Map<string, ScopedProjectRef[]>();
   const seenProjectRefs = new Set<string>();
-  for (const project of input.projects) {
+  for (const project of visibleProjects) {
     const physicalProjectKey = derivePhysicalProjectKey(project);
     const logicalKey =
       resolvedPhysicalProjects.get(physicalProjectKey)?.logicalKey ??

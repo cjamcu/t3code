@@ -15,7 +15,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/
 import { SidebarInset } from "../components/ui/sidebar";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { useDeadlinePassed } from "../hooks/useDeadline";
-import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { isDraftProject, useNewThreadHandler } from "../hooks/useHandleNewThread";
 import {
   readProject,
   useAllEnvironmentShellsBootstrapped,
@@ -70,7 +70,7 @@ function IndexDraftLanding() {
   const timedOut = useDeadlinePassed(waitingForPrimary ? deadline : null);
 
   const recentProjects = sortScopedProjectsForSidebar(
-    projects.filter((project) => project.archivedAt == null),
+    projects.filter(isDraftProject),
     threads,
     "updated_at",
   );
@@ -98,9 +98,8 @@ function IndexDraftLanding() {
     startedAttemptRef.current = attempt;
     void handleNewThread(projectRef, { replace: true })
       .then((opened) => {
-        if (opened === null) {
-          setStartState((state) => ({ ...state, retryRequest: state.retryRequest + 1 }));
-        }
+        // A refused draft won't succeed by retrying the same project on every render.
+        if (opened === null) setStartState((state) => ({ ...state, failed: true }));
       })
       .catch(() => {
         setStartState((state) => ({ ...state, failed: true }));

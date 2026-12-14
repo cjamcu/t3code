@@ -1,3 +1,4 @@
+import { BOT_PROJECT_ID } from "@t3tools/contracts";
 import {
   scopedProjectKey,
   scopeProjectRef,
@@ -121,6 +122,7 @@ export function createNewThreadHandler(router: AnyRouter) {
       group?: ThreadGroup;
     },
   ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
+    if (projectRef.projectId === BOT_PROJECT_ID) return Promise.resolve(null);
     const projects = readProjects();
     const projectGroupingSettings = selectProjectGroupingSettings(getClientSettings());
     // Read at call time; status pushes replace the config map and would recreate every sidebar handler.
@@ -445,6 +447,10 @@ export function createNewThreadHandler(router: AnyRouter) {
   };
 }
 
+export function isDraftProject(project: EnvironmentProject): boolean {
+  return project.archivedAt == null && project.id !== BOT_PROJECT_ID;
+}
+
 export function resolveDefaultProjectRef(
   projects: ReadonlyArray<EnvironmentProject>,
   projectOrder: readonly string[],
@@ -452,14 +458,13 @@ export function resolveDefaultProjectRef(
   fallbackReady = true,
   groupingSettings?: ProjectGroupingSettings,
 ): ScopedProjectRef | null {
-  const lastUsed = projects.find(
+  const liveProjects = projects.filter(isDraftProject);
+  const lastUsed = liveProjects.find(
     (project) =>
-      project.archivedAt == null &&
       scopedProjectKey(scopeProjectRef(project.environmentId, project.id)) === lastUsedProjectKey,
   );
   if (lastUsed) return scopeProjectRef(lastUsed.environmentId, lastUsed.id);
   if (!fallbackReady) return null;
-  const liveProjects = projects.filter((project) => project.archivedAt == null);
   const [firstProject] = orderItemsByPreferredIds({
     items: liveProjects,
     preferredIds: projectOrder,

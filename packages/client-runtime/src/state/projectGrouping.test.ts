@@ -1,4 +1,9 @@
-import { EnvironmentId, ProjectId, SourceControlProviderKind } from "@t3tools/contracts";
+import {
+  BOT_PROJECT_ID,
+  EnvironmentId,
+  ProjectId,
+  SourceControlProviderKind,
+} from "@t3tools/contracts";
 import { mFallback, type M } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -109,6 +114,16 @@ function settings(
 }
 
 describe("buildProjectGroups", () => {
+  it("keeps ordinary projects named Bots while hiding the managed project", () => {
+    const user = makeProject("user", "/user", { title: "Bots" });
+    const managed = makeProject(BOT_PROJECT_ID, "/managed", { title: "Bots" });
+    const groups = buildProjectGroups({
+      projects: [managed, user],
+      settings: settings("repository"),
+    });
+    expect(groups.map((group) => group.representative.id)).toEqual([user.id]);
+    expect(groups[0]?.memberProjectRefs).toEqual([{ environmentId, projectId: user.id }]);
+  });
   it.each(["repository"] as const)(
     "coalesces scratch homes in %s mode without merging ordinary same-title projects",
     (mode) => {

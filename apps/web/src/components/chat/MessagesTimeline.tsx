@@ -2,6 +2,7 @@ import { readAloudController } from "../../speech/readAloud";
 import { setReadAloudRevealer } from "../../speech/readAloudHighlight";
 import { readAloudSourceAt } from "../../speech/readAloudHighlight";
 import { toastReadAloudError } from "./ReadAloudButton";
+import { BotAvatar } from "../bots/BotAvatar";
 import { T, useGT, useMessages, Var } from "gt-react";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
@@ -365,6 +366,7 @@ interface MessagesTimelineProps {
   /** The footer's content grew, such as a new queued turn or status line. */
   onFooterGrow?: () => void;
   findOpen?: boolean;
+  botName?: string | undefined;
   hideEmptyPlaceholder?: boolean;
   /** Composer space to center the empty state against; held steady through collapse. */
   emptyPlaceholderInset: number;
@@ -477,6 +479,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   liveFollowEnabled,
   onViewportAttach,
   onFooterGrow,
+  botName,
   hideEmptyPlaceholder = false,
   emptyPlaceholderInset,
   topFadeEnabled = false,
@@ -1805,7 +1808,15 @@ const ConversationTimeline = memo(function ConversationTimeline({
               {footerStatus}
             </div>
           )}
-          {hideEmptyPlaceholder ? null : (
+          {hideEmptyPlaceholder ? null : botName ? (
+            <Empty size="compact">
+              <BotAvatar name={botName} className="size-12 rounded-2xl" />
+              <EmptyHeader>
+                <EmptyTitle className="wrap-anywhere">{botName}</EmptyTitle>
+                <EmptyDescription>{gt`Send a message or ask me to schedule a routine.`}</EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          ) : (
             <Empty size="compact">
               <EmptyMedia variant="icon">
                 <MessageSquareIcon />

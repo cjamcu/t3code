@@ -8,6 +8,7 @@ import { CalendarClockIcon, PencilIcon, PlayIcon, Settings2Icon } from "lucide-r
 import { useState } from "react";
 import { textDirection } from "~/textDirection";
 import {
+  scheduledTaskThreadMode,
   AuthOrchestrationOperateScope,
   type EnvironmentId,
   type ScheduledTask,
@@ -77,6 +78,7 @@ function taskScheduleLine(
 export function ThreadAutomationsPanel(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly botName?: string;
 }) {
   const canOperate = useAtomValue(
     serverEnvironment.runScheduledTaskNow.permissionAtom(props.environmentId),
@@ -98,10 +100,12 @@ export function ThreadAutomationsPanel(props: {
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
 
   const boundTasks = (tasksQuery.data?.tasks ?? []).filter(
-    (task) => task.threadId === props.threadId,
+    (task) =>
+      task.threadId === props.threadId &&
+      (!props.botName || scheduledTaskThreadMode(task) !== "new_thread"),
   );
 
-  if (tasksQuery.error === null && boundTasks.length === 0) return null;
+  if (!props.botName && tasksQuery.error === null && boundTasks.length === 0) return null;
 
   const reportFailure = (title: string, error: unknown) => {
     toastManager.add(
@@ -150,7 +154,7 @@ export function ThreadAutomationsPanel(props: {
   return (
     <ThreadDetailsSection
       headingId="thread-details-automations-heading"
-      title={gt`Automations`}
+      title={props.botName ? gt`Routines` : gt`Automations`}
       data-thread-automations-panel
       actions={
         <SharedTooltipTrigger
@@ -178,12 +182,21 @@ export function ThreadAutomationsPanel(props: {
         />
       }
     >
+      {props.botName && tasksQuery.error === null && !boundTasks.length ? (
+        <p className="px-2.5 pb-2 text-xs leading-relaxed text-muted-foreground">
+          {tasksQuery.data
+            ? gt`No routines yet. Ask ${{ name: props.botName }} to schedule one in this chat.`
+            : gt`Loading…`}
+        </p>
+      ) : null}
       <ul className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0">
         {boundTasks.map((task) => (
           <li
             key={task.id}
             className={cn(
               "group flex items-center rounded-lg py-1.5",
+              props.botName &&
+                "flex-wrap gap-y-1 [&>div]:basis-[calc(100%-2rem)] [&>button:first-of-type]:ms-auto",
               THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
             )}
           >
@@ -217,7 +230,12 @@ export function ThreadAutomationsPanel(props: {
               >
                 {task.title}
               </span>
-              <p className="truncate text-2xs text-muted-foreground">
+              <p
+                className={cn(
+                  "text-2xs text-muted-foreground",
+                  props.botName ? "wrap-anywhere" : "truncate",
+                )}
+              >
                 {taskScheduleLine(task, timestampFormat, tasksQuery.data?.timeZone, m)}
               </p>
             </SharedTooltipTrigger>

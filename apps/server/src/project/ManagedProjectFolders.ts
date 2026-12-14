@@ -1,4 +1,5 @@
 import {
+  BOT_PROJECT_ID,
   CommandId,
   GitCommandError,
   type GitManagerServiceError,
@@ -21,6 +22,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
+import * as Semaphore from "effect/Semaphore";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
@@ -72,6 +74,9 @@ export class ScratchProjectError extends Schema.TaggedError<ScratchProjectError>
 export const scratchFolderRoot = (baseDir: string, path: Path.Path) =>
   path.resolve(baseDir, "scratch");
 
+export const botFolderRoot = (baseDir: string, path: Path.Path) =>
+  path.resolve(baseDir, "bot-workspaces");
+
 export type ScratchError = ScratchUnavailableError | ScratchFolderError | ScratchProjectError;
 
 // The spawner checks cwd before spawning, so NotFound from spawn itself means a missing executable.
@@ -116,6 +121,7 @@ export class ManagedProjectFolders extends Context.Service<
     readonly scratchRoot: Effect.Effect<Option.Option<string>>;
     /** Like scratchRoot, but waits out failed Git checks until Git answers. */
     readonly settledScratchRoot: Effect.Effect<Option.Option<string>>;
+    readonly ensureBotProject: Effect.Effect<{ readonly projectId: ProjectId }, ScratchError>;
     readonly ensureScratchProject: Effect.Effect<{ readonly projectId: ProjectId }, ScratchError>;
     readonly isScratchProject: (projectId: ProjectId) => Effect.Effect<boolean>;
     readonly folderForThread: (input: {
@@ -365,6 +371,38 @@ const make = Effect.gen(function* () {
     },
   );
 
+  // The project is private to this environment. Keep workspaces separate from
+  // the bot database and from the generic "No project" tree.
+  const botRoot = botFolderRoot(config.baseDir, path);
+  const botLock = yield* Semaphore.make(1);
+  const ensureBotProject = botLock.withPermits(1)(
+    Effect.gen(function* () {
+      yield* scratchProbe.pipe(Effect.flatMap(Effect.fromResult));
+      yield* makeScratchFolder(botRoot);
+      const id = yield* random
+        .uuidV4()
+        .pipe(
+          Effect.mapError((cause) => new ScratchProjectError({ workspaceRoot: botRoot, cause })),
+        );
+      const { project } = yield* projects
+        .bootstrap({
+          commandId: CommandId.make("bot-project:" + id),
+          projectId: BOT_PROJECT_ID,
+          title: "Bots",
+          workspaceRoot: botRoot,
+        })
+        .pipe(
+          Effect.mapError((cause) => new ScratchProjectError({ workspaceRoot: botRoot, cause })),
+        );
+      if (project.id !== BOT_PROJECT_ID || path.resolve(project.workspaceRoot) !== botRoot)
+        return yield* new ScratchProjectError({
+          workspaceRoot: botRoot,
+          cause: "Bot directory is already in use.",
+        });
+      return { projectId: project.id };
+    }),
+  );
+
   const isScratchRoot = (projectId: ProjectId, root: string) =>
     projects.getById(projectId).pipe(
       Effect.map(
@@ -386,9 +424,18 @@ const make = Effect.gen(function* () {
   const folderForThread: ManagedProjectFolders["Service"]["folderForThread"] = Effect.fn(
     "ManagedProjectFolders.folderForThread",
   )(function* (input) {
-    const root = yield* scratchRoot;
+    const managedBot = input.projectId === BOT_PROJECT_ID;
+    const root = managedBot ? Option.some(botRoot) : yield* scratchRoot;
     if (Option.isNone(root)) return Option.none();
-    if (!(yield* isScratchRoot(input.projectId, root.value))) return Option.none();
+    if (!(yield* isScratchRoot(input.projectId, root.value))) {
+      // Never fall back to running a bot in a shared project root.
+      if (managedBot)
+        return yield* new ScratchFolderError({
+          folder: botRoot,
+          cause: "Missing internal bot project.",
+        });
+      return Option.none();
+    }
     const date = DateTime.formatIso(yield* DateTime.now).slice(0, 10);
     const words = folderWords(input.text);
     const id = input.threadId.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -538,6 +585,7 @@ const make = Effect.gen(function* () {
   return ManagedProjectFolders.of({
     scratchRoot,
     settledScratchRoot,
+    ensureBotProject,
     ensureScratchProject,
     isScratchProject,
     folderForThread,

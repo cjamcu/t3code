@@ -39,6 +39,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import * as Bots from "../bots/Bots.ts";
 import * as ServerConfig from "../config.ts";
 import {
   CLAUDE_PROVIDER,
@@ -464,6 +465,8 @@ export const layer: Layer.Layer<
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const profileDelivery = Bots.makeProfileDeliveryCache();
+    const botContext = yield* Bots.makeThreadContext((yield* ServerConfig.ServerConfig).stateDir);
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const projects = yield* ProjectService.ProjectService;
@@ -2736,7 +2739,37 @@ export const layer: Layer.Layer<
         budget,
       } = handoffContext;
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
+      const identity =
+        slashCommand || goalCommand || (manualResume && unsentResumeMessage === undefined)
+          ? ""
+          : yield* botContext(projection.thread.id);
+      // A profile belongs to the native conversation until a compaction or rewind.
+      // Fetch only completed compaction markers, and only for dedicated bots.
+      const botProfile =
+        identity === ""
+          ? undefined
+          : profileDelivery.prepare({
+              threadId: projection.thread.id,
+              profile: identity,
+              nativeId: loadedProviderThread.nativeThreadRef?.nativeId,
+              accepted: (id) =>
+                acceptedAttempts.some(
+                  (source) =>
+                    source.id === id &&
+                    source.nativeThreadId === loadedProviderThread.nativeThreadRef?.nativeId,
+                ),
+              compactedAt: yield* projectionStore
+                .getThreadRecords(run.threadId, ["turnItems"], {
+                  turnItemTypes: ["compaction"],
+                  turnItemStatuses: ["completed"],
+                })
+                .pipe(
+                  Effect.map(({ turnItems }) => turnItems.at(-1)?.id ?? ""),
+                  Effect.orElseSucceed(() => undefined),
+                ),
+            });
       const carriesPendingContext =
+        identity !== "" ||
         effectiveHandoffs.length > 0 ||
         retryHandoff.handoffs.length > 0 ||
         retryHandoff.attachments.length > 0 ||
@@ -3044,7 +3077,13 @@ export const layer: Layer.Layer<
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
           const requestText =
             turnInput.resume && prompted && userText === "" ? RESUME_PROMPT : userText;
-          const text = slashCommand ? userText : withInlineContext(context, requestText);
+          // Keep the sender note directly beside the message. A peer's request must
+          // not acquire the "User message" heading just because this is a bot.
+          const prompt = slashCommand ? userText : withInlineContext(context, requestText);
+          const botPrefix = compact
+            ? ""
+            : (botProfile?.prefixFor(targetThread.nativeThreadRef?.nativeId) ?? "");
+          const text = botPrefix === "" ? prompt : botPrefix + "\n\n" + prompt;
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
@@ -3085,6 +3124,8 @@ export const layer: Layer.Layer<
           yield* inlineDeliveryLock.withPermits(1)(
             Effect.gen(function* () {
               if (promptDroppedOnTerminal) return;
+              if (botPrefix !== "")
+                botProfile?.accepted(targetThread.nativeThreadRef?.nativeId, attempt.id);
               // After provider acceptance, failed delivery bookkeeping must not stop live ingestion.
               const nativeThreadId = targetThread.nativeThreadRef?.nativeId;
               yield* Effect.forEach(

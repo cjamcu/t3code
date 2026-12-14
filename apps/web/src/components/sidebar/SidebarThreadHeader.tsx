@@ -1,5 +1,13 @@
 import { useGT } from "gt-react";
-import { HistoryIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
+import { openBots } from "../bots/botDialogStore";
+import {
+  Settings2Icon,
+  PlusIcon,
+  HistoryIcon,
+  SearchIcon,
+  SquarePenIcon,
+  XIcon,
+} from "lucide-react";
 import {
   type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -24,6 +32,7 @@ export interface SidebarThreadHeaderProps {
   newThreadShortcutLabel: string | null | undefined;
   newThreadInProjectShortcutLabel: string | null | undefined;
   showNewThreadInProjectHint: boolean;
+  botsOnly?: boolean;
   searchInputRef: RefObject<HTMLInputElement | null>;
   searchQuery: string;
   onSearchQueryChange: (value: string) => void;
@@ -42,6 +51,7 @@ export function SidebarThreadHeader({
   newThreadShortcutLabel,
   newThreadInProjectShortcutLabel,
   showNewThreadInProjectHint,
+  botsOnly,
   searchInputRef,
   searchQuery,
   onSearchQueryChange,
@@ -72,8 +82,10 @@ export function SidebarThreadHeader({
           value={searchQuery}
           onChange={(event) => onSearchQueryChange(event.currentTarget.value)}
           onKeyDown={onSearchKeyDown}
-          placeholder={gt({ context: "search field placeholder" })`Search`}
-          aria-label={gt`Search threads`}
+          placeholder={
+            botsOnly ? gt`Search bots` : gt({ context: "search field placeholder" })`Search`
+          }
+          aria-label={botsOnly ? gt`Search bots` : gt`Search threads`}
           role="combobox"
           aria-autocomplete="list"
           aria-expanded={resultsVisible}
@@ -85,7 +97,7 @@ export function SidebarThreadHeader({
           }
           className="min-w-0 flex-1"
         />
-        {history.queries.length > 0 ? (
+        {!botsOnly && history.queries.length > 0 ? (
           <Menu>
             <MenuTrigger
               render={
@@ -118,7 +130,7 @@ export function SidebarThreadHeader({
             size="icon-micro"
             variant="ghost-muted"
             className="shrink-0"
-            aria-label={gt`Clear thread search`}
+            aria-label={botsOnly ? gt`Clear search` : gt`Clear thread search`}
             onClick={() => {
               onClearSearch();
               searchInputRef.current?.focus();
@@ -129,28 +141,44 @@ export function SidebarThreadHeader({
         ) : null}
       </div>
       <div className="flex shrink-0 items-center">
-        {hasProjects ? projectScope : null}
-        <SidebarHeaderIconButton
-          label={gt`New thread`}
-          tooltip={
-            showNewThreadInProjectHint ? (
-              <span className="flex flex-col gap-0.5">
-                <span>{newThreadLabel}</span>
-                <span className="text-muted-foreground">
-                  {newThreadInProjectShortcutLabel
-                    ? gt`New thread in current project: Shift+click (${{ shortcut: newThreadInProjectShortcutLabel }})`
-                    : gt`New thread in current project: Shift+click`}
-                </span>
-              </span>
-            ) : (
-              newThreadLabel
-            )
-          }
-          disabled={newThreadDisabled}
-          onClick={onNewThread}
-        >
-          <SquarePenIcon />
-        </SidebarHeaderIconButton>
+        {botsOnly ? (
+          <>
+            <SidebarHeaderIconButton label={gt`Open bots`} onClick={() => openBots()}>
+              <Settings2Icon />
+            </SidebarHeaderIconButton>
+            <SidebarHeaderIconButton
+              label={gt`New bot`}
+              onClick={() => openBots(null, { kind: "create" })}
+            >
+              <PlusIcon />
+            </SidebarHeaderIconButton>
+          </>
+        ) : (
+          <>
+            {hasProjects ? projectScope : null}
+            <SidebarHeaderIconButton
+              label={gt`New thread`}
+              tooltip={
+                showNewThreadInProjectHint ? (
+                  <span className="flex flex-col gap-0.5">
+                    <span>{newThreadLabel}</span>
+                    <span className="text-muted-foreground">
+                      {newThreadInProjectShortcutLabel
+                        ? gt`New thread in current project: Shift+click (${{ shortcut: newThreadInProjectShortcutLabel }})`
+                        : gt`New thread in current project: Shift+click`}
+                    </span>
+                  </span>
+                ) : (
+                  newThreadLabel
+                )
+              }
+              disabled={newThreadDisabled}
+              onClick={onNewThread}
+            >
+              <SquarePenIcon />
+            </SidebarHeaderIconButton>
+          </>
+        )}
       </div>
     </div>
   );
