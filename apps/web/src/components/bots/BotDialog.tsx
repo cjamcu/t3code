@@ -177,11 +177,6 @@ export function BotPanel({
     setError(null);
     setView(next);
   };
-  function run(input: BotPanelInput) {
-    setBusy(true);
-    setError(null);
-    return request(input);
-  }
   async function request(input: BotPanelInput, signal?: AbortSignal) {
     const result = await manage(input, signal);
     if (signal?.aborted) return false;
@@ -196,10 +191,16 @@ export function BotPanel({
       setView({ kind: "list" });
     return true;
   }
+  function run(input: BotPanelInput) {
+    setBusy(true);
+    setError(null);
+    return request(input);
+  }
   const refresh = useEffectEvent((signal: AbortSignal) => request({ action: "list" }, signal));
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- load the host's bot inbox when the dialog mounts or permission is granted
   useEffect(() => {
     const controller = new AbortController();
+    // oxlint-disable-next-line react/set-state-in-effect -- request only updates state after awaiting the bot list and checking cancellation.
     void refresh(controller.signal);
     return () => controller.abort();
   }, []);
