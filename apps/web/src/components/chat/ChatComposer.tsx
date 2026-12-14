@@ -59,7 +59,6 @@ import {
   clampManagedRuntimeMode,
   ProviderDriverKind,
   ProviderInstanceId,
-  PROVIDER_DISPLAY_NAMES,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
@@ -324,6 +323,7 @@ import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { Kbd } from "../ui/kbd";
 import { useSoftwareKeyboardOpen } from "../../hooks/useSoftwareKeyboardOpen";
 import { useStableCallback } from "../../hooks/useStableCallback";
+import type { TimelineScrollKey } from "./pageScrollController";
 import { usePanelAnimationSettings } from "../../panelAnimations";
 import { readHostEnvironmentId } from "../../state/primaryEnvironment";
 import {
@@ -512,7 +512,6 @@ export interface ChatComposerProps {
   pendingApprovals: PendingApproval[];
   onHeldRequestIdsChange: (requestIds: ReadonlySet<string>) => void;
   pendingUserInputs: PendingUserInput[];
-  questionProvider?: ProviderDriverKind | undefined;
   activePendingIsResponding: boolean;
   respondingRequestIds: RuntimeRequestId[];
 
@@ -549,7 +548,7 @@ export interface ChatComposerProps {
   composerFilesRef: React.RefObject<ComposerFileAttachment[]>;
   composerTerminalContextsRef: React.RefObject<TerminalContextDraft[]>;
   composerRef: React.RefObject<ChatComposerHandle | null>;
-  onPageScrollKeyDown: (key: "PageUp" | "PageDown") => void;
+  onPageScrollKeyDown: (key: TimelineScrollKey, repeat: boolean) => boolean;
   onPageScrollKeyUp: (key: string) => void;
   onPageScrollRelease: () => void;
 
@@ -725,7 +724,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     pendingApprovals,
     onHeldRequestIdsChange,
     pendingUserInputs: incomingPendingUserInputs,
-    questionProvider,
     activePendingIsResponding: incomingPendingIsResponding,
     respondingRequestIds,
     runtimeMode,
@@ -4584,11 +4582,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onToggleOption={onSelectActivePendingUserInputOption}
                     onAdvance={onAdvanceActivePendingUserInput}
                     onDismiss={onDismissActivePendingUserInput}
-                    providerLabel={
-                      questionProvider && questionProvider !== "acpRegistry"
-                        ? (PROVIDER_DISPLAY_NAMES[questionProvider] ?? null)
-                        : null
-                    }
                   />
                 ) : null}
               </ComposerBanner.Root>
@@ -4882,7 +4875,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                             type="button"
                             tabIndex={-1}
                             aria-label={gt`Use suggested prompt`}
-                            className="pointer-events-auto relative ms-2 inline-flex cursor-pointer rounded align-[1px] pointer-coarse:after:absolute pointer-coarse:after:left-1/2 pointer-coarse:after:top-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 [&:hover_kbd]:text-foreground"
+                            className="pointer-events-auto relative ms-2 -top-px inline-flex cursor-pointer rounded pointer-coarse:after:absolute pointer-coarse:after:left-1/2 pointer-coarse:after:top-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 [&:hover_kbd]:text-foreground"
                             onPointerDown={(event) => event.preventDefault()}
                             onClick={() => {
                               const accepted = promptSuggestionToAccept(
