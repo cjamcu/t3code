@@ -258,7 +258,9 @@ export const changeWatch = Effect.fn("BotPanel.changeWatch")(function* (
           message:
             input.operation === "interval"
               ? "Choose an existing watch and provide pollIntervalSeconds."
-              : "Provide a listening instruction or choose an existing watch.",
+              : input.autoRoute
+                ? "Choose a dedicated bot and a resource without another coordinator."
+                : "Provide a listening instruction or choose an existing watch.",
         });
       return yield* bots.watches.list(input.name);
     }),

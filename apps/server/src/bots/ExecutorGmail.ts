@@ -85,7 +85,7 @@ for (const change of delta.data.history ?? []) {
     if (seen.has(message.id) || message.labelIds?.some(l=>["SPAM","TRASH","DRAFT","SENT"].includes(l))) continue;
     seen.add(message.id);
     const meta = await api.messages.get({
-      userId:email, id:message.id, format:"metadata", metadataHeaders:["From","Subject"],
+      userId:email, id:message.id, format:"metadata", metadataHeaders:["From","Subject","To"],
       fields:"id,labelIds,payload(headers)"
     });
     if (!meta.ok) {
@@ -95,7 +95,7 @@ for (const change of delta.data.history ?? []) {
     if (meta.data.id !== message.id) return {error:"format"};
     if (meta.data.labelIds?.some(l=>["SPAM","TRASH","DRAFT","SENT"].includes(l))) continue;
     const get = name => meta.data.payload?.headers?.find(h=>h.name.toLowerCase()===name)?.value?.slice(0,512);
-    events.push({id:message.id, from:get("from"), subject:get("subject")});
+    events.push({id:message.id, from:get("from"), to:get("to"), subject:get("subject")});
   }
 }
 const next = delta.data.nextPageToken;
@@ -222,9 +222,9 @@ export class ExecutorGmail {
       const batch = yield* Effect.try({
         try: () =>
           events.map((raw) => {
-            const { id, subject, from } = fields(raw);
+            const { id, subject, from, to } = fields(raw);
             if (typeof id !== "string" || !/^[a-f0-9]{1,40}$/i.test(id)) throw fail("format");
-            const event = decodeEvent({ id, subject, from, type: "gmail" }, resource.account);
+            const event = decodeEvent({ id, subject, from, to, type: "gmail" }, resource.account);
             return { ...event, reference: address + ":" + id };
           }),
         catch: () => fail("format"),

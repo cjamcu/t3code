@@ -514,6 +514,7 @@ it("edits polling only by opt-in and removes the watch from the linked bot", asy
   await expect.element(toggle).toHaveAttribute("aria-checked", "false");
   const interval = page.getByRole("combobox", { name: "Interval" });
   await expect.element(interval).not.toBeInTheDocument();
+  await userEvent.click(page.getByRole("switch", { name: "Automatic routing" }));
   await userEvent.click(toggle);
   await expect.element(interval).toHaveTextContent("Every 5 min");
   await userEvent.click(interval);
@@ -526,6 +527,7 @@ it("edits polling only by opt-in and removes the watch from the linked bot", asy
     operation: "save",
     polling: true,
     pollIntervalSeconds: 5,
+    autoRoute: true,
     resource: "abc",
     server: "Inbox",
   });

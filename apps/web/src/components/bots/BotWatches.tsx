@@ -58,6 +58,7 @@ export function BotWatches({ name, threadId, environmentId, busy, watches, run }
   const [server, setServer] = useState<string | null>(null);
   const [instruction, setInstruction] = useState("");
   const [resource, setResource] = useState("");
+  const [autoRoute, setAutoRoute] = useState(false);
   const [polling, setPolling] = useState(false);
   const [seconds, setSeconds] =
     useState<(typeof BOT_POLL_INTERVALS)[number]>(DEFAULT_BOT_POLL_SECONDS);
@@ -70,6 +71,7 @@ export function BotWatches({ name, threadId, environmentId, busy, watches, run }
     setServer(value);
     setInstruction(row?.instruction ?? "");
     setResource(row?.resource ?? "");
+    setAutoRoute(row?.autoRoute ?? false);
     setPolling(row?.polling ?? false);
     setSeconds(row?.pollIntervalSeconds ?? DEFAULT_BOT_POLL_SECONDS);
   }
@@ -155,6 +157,7 @@ export function BotWatches({ name, threadId, environmentId, busy, watches, run }
               {w.paused ? gt`Resume` : gt`Pause`}
             </Button>
           </div>
+          {w.autoRoute ? <p className="text-xs font-medium">{gt`Automatic routing`}</p> : null}
           <p className="wrap-anywhere">{w.instruction}</p>
           <p role="status" className="text-xs text-muted-foreground">
             {status(w)}
@@ -198,6 +201,15 @@ export function BotWatches({ name, threadId, environmentId, busy, watches, run }
               </SelectPopup>
             </Select>
           ) : null}
+          {resource || autoRoute ? (
+            <div className="space-y-1">
+              <label className="flex items-center gap-2">
+                <Switch size="sm" checked={autoRoute} onCheckedChange={setAutoRoute} />
+                {gt`Automatic routing`}
+              </label>
+              <p className="text-xs text-muted-foreground">{gt`Send each event to one matching bot with access. This bot handles the rest.`}</p>
+            </div>
+          ) : null}
           <label className="flex items-center gap-2">
             <Switch size="sm" checked={polling} onCheckedChange={setPolling} />
             {gt`Allow polling if live updates are unavailable`}
@@ -227,14 +239,15 @@ export function BotWatches({ name, threadId, environmentId, busy, watches, run }
           <div className="flex flex-wrap gap-2">
             <Button
               size="sm"
-              disabled={busy || !instruction.trim()}
+              disabled={busy || (autoRoute ? !resource : !instruction.trim())}
               onClick={async () => {
                 if (
                   await run({
                     ...base,
                     operation: "save",
                     server,
-                    instruction: instruction.trim(),
+                    ...(instruction.trim() ? { instruction: instruction.trim() } : {}),
+                    autoRoute,
                     polling,
                     ...(polling ? { pollIntervalSeconds: seconds } : {}),
                     ...(resource ? { resource } : {}),

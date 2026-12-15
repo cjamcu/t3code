@@ -12,6 +12,8 @@ export type WatchRow = {
   server: string;
   instruction: string;
   resource: string | null;
+  autoRoute?: number;
+  routedBy?: string;
   polling: number;
   pollIntervalSeconds: Seconds;
   effectivePollIntervalSeconds: Seconds | null;
@@ -44,6 +46,11 @@ export const makeWatchStore = Effect.gen(function* () {
     polling INTEGER NOT NULL, paused INTEGER DEFAULT 0, binding TEXT, account TEXT,
     status TEXT DEFAULT 'pending', updatedAt INTEGER DEFAULT 0, version TEXT, feed TEXT,
     choices TEXT DEFAULT '[]', PRIMARY KEY(name,server))`;
+  // One coordinator per selected resource. Its watch owns the grant, not the specialists.
+  yield* sql`CREATE TABLE IF NOT EXISTS bot_auto_routes (
+    name TEXT NOT NULL, server TEXT NOT NULL, resource TEXT NOT NULL,
+    PRIMARY KEY(server,resource), UNIQUE(name,server),
+    FOREIGN KEY(name,server) REFERENCES bot_watches(name,server) ON DELETE CASCADE)`;
   yield* sql`CREATE TABLE IF NOT EXISTS bot_watch_intervals (
     name TEXT NOT NULL, server TEXT NOT NULL, seconds INTEGER NOT NULL, effective INTEGER,
     PRIMARY KEY(name,server), FOREIGN KEY(name,server) REFERENCES bot_watches(name,server) ON DELETE CASCADE)`;
@@ -58,6 +65,7 @@ export const makeWatchStore = Effect.gen(function* () {
 
   // Watches already polling before intervals were configurable keep their one-minute cadence.
   const rows = (name?: string) => sql<WatchRow>`SELECT w.*,b.paused AS disabled,b.goal,
+    EXISTS(SELECT 1 FROM bot_auto_routes r WHERE r.name=w.name AND r.server=w.server AND r.resource=w.resource) AS autoRoute,
     coalesce(i.seconds,CASE WHEN w.polling=1 THEN 60 ELSE ${DEFAULT_BOT_POLL_SECONDS} END) AS pollIntervalSeconds,
     i.effective AS effectivePollIntervalSeconds FROM bot_watches w
     LEFT JOIN bot_watch_intervals i ON i.name=w.name AND i.server=w.server
@@ -70,6 +78,7 @@ export const makeWatchStore = Effect.gen(function* () {
       server: w.server,
       instruction: w.instruction,
       resource: w.resource,
+      ...(w.autoRoute ? { autoRoute: true } : {}),
       polling: !!w.polling,
       pollIntervalSeconds: w.pollIntervalSeconds,
       ...(w.status === "polling" &&
@@ -100,12 +109,28 @@ export const makeWatchStore = Effect.gen(function* () {
       if (c.operation === "interval" && (!existing || c.pollIntervalSeconds === undefined))
         return false;
       if (c.operation === "save") {
-        if (!c.instruction) return false;
+        const instruction =
+          c.instruction ??
+          (c.autoRoute
+            ? "Review unmatched events, alert only when relevant and ask if a decision is needed. Read only."
+            : undefined);
+        if (!instruction) return false;
+        if (c.autoRoute) {
+          if (!c.resource) return false;
+          const [owner] =
+            yield* sql`SELECT 1 FROM bot_profiles WHERE name=${c.name} AND threadId=${c.threadId} AND dedicated=1`;
+          const [other] =
+            yield* sql`SELECT 1 FROM bot_auto_routes WHERE server=${c.server} AND resource=${c.resource} AND name<>${c.name}`;
+          if (!owner || other) return false;
+        }
         yield* sql`INSERT INTO bot_watches(name,threadId,server,instruction,resource,polling)
-        VALUES(${c.name},${c.threadId},${c.server},${c.instruction},${c.resource ?? null},${c.polling ? 1 : 0})
+        VALUES(${c.name},${c.threadId},${c.server},${instruction},${c.resource ?? null},${c.polling ? 1 : 0})
         ON CONFLICT(name,server) DO UPDATE SET instruction=excluded.instruction,
         resource=excluded.resource,polling=excluded.polling,id=lower(hex(randomblob(16))),
         status='pending',updatedAt=0,version=NULL,feed=NULL,choices='[]'`;
+        yield* sql`DELETE FROM bot_auto_routes WHERE name=${c.name} AND server=${c.server}`;
+        if (c.autoRoute && c.resource)
+          yield* sql`INSERT INTO bot_auto_routes(name,server,resource) VALUES(${c.name},${c.server},${c.resource})`;
       }
       const seconds = c.pollIntervalSeconds ?? (existing?.polling ? 60 : DEFAULT_BOT_POLL_SECONDS);
       yield* sql`INSERT INTO bot_watch_intervals(name,server,seconds) VALUES(${c.name},${c.server},${seconds})
@@ -192,17 +217,37 @@ export const makeWatchStore = Effect.gen(function* () {
       yield* sql`INSERT OR IGNORE INTO bot_event_receipts VALUES(${scope},${event}) RETURNING event`;
     return added.length > 0;
   });
+  // A bot with its own rule (including a paused rule or another account) never
+  // inherits wider access. Only fetch the profile fields needed for routing.
+  const specialists = (owner: WatchRow) => sql<{
+    name: string;
+    threadId: string;
+    goal: string;
+    groupName: string | null;
+  }>`
+    SELECT p.name,p.threadId,p.goal,p.groupName FROM bot_profiles p
+    WHERE p.dedicated=1 AND p.paused=0 AND p.threadId IS NOT NULL AND p.name<>${owner.name}
+    AND NOT EXISTS (SELECT 1 FROM bot_watches w WHERE w.name=p.name AND w.server=${owner.server})`;
   const record = Effect.fn("WatchStore.record")(function* (
     watch: WatchRow,
     episode: string,
     evidence: string,
   ) {
-    const written = yield* sql`INSERT INTO bot_event_context SELECT name,${episode},${evidence}
-      FROM bot_watches WHERE id=${watch.id} AND paused=0 RETURNING name`;
+    // Recheck the coordinator grant and destination in the receipt transaction.
+    const written =
+      yield* sql`INSERT INTO bot_event_context SELECT ${watch.name},${episode},${evidence}
+      FROM bot_watches w JOIN bots b ON b.name=w.name AND b.threadId=w.threadId
+      WHERE w.id=${watch.id} AND w.paused=0 AND b.paused=0 AND w.name=${watch.routedBy ?? watch.name}
+      AND (w.name=${watch.name} OR (
+        EXISTS (SELECT 1 FROM bot_auto_routes r WHERE r.name=w.name AND r.server=w.server AND r.resource=w.resource)
+        AND EXISTS (SELECT 1 FROM bot_profiles p WHERE p.name=${watch.name} AND p.dedicated=1 AND p.threadId=${watch.threadId})
+        AND NOT EXISTS (SELECT 1 FROM bot_watches own WHERE own.name=${watch.name} AND own.server=w.server)
+      )) RETURNING name`;
     return written.length > 0;
   });
   return {
     rows,
+    specialists,
     list,
     change,
     pin,

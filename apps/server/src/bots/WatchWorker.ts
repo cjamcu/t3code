@@ -1,3 +1,4 @@
+import { independent } from "./BotRouting.ts";
 import type { Sink } from "./BotFollowups.ts";
 import {
   CommandId,
@@ -23,7 +24,7 @@ import { McpClientOAuth } from "../mcp/McpClientOAuth.ts";
 import { resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import { environmentReferenceNames } from "../mcp/mcpEnvironmentReferences.ts";
 import { digest, FeedFailure, isFeedFailure, McpEvents } from "./McpEvents.ts";
-import { type Adapter, Adapters, EventSource, route } from "./EventSources.ts";
+import { type Adapter, Adapters, EventSource, route, autoRoute } from "./EventSources.ts";
 import type { WatchRow } from "./WatchStore.ts";
 import * as Bots from "./Bots.ts";
 
@@ -241,6 +242,11 @@ export function makeWorker(
                 }
                 const processed: string[] = [];
                 const candidates = allowed.map((m) => m.watch);
+                const owner = candidates.find((w) => w.autoRoute);
+                const profiles =
+                  owner && checkpoint && !isolated && unseen.size
+                    ? yield* watches.specialists(owner)
+                    : [];
                 for (const event of batch.events) {
                   if (!unseen.delete(event.id)) continue;
                   processed.push(event.id);
@@ -249,12 +255,27 @@ export function makeWorker(
                   // delivery transactionally, then seal the feed receipt after all claims.
                   // Legacy receipts remain valid when upgrading an existing mailbox.
                   const gmail = source instanceof ExecutorGmail;
-                  const recipients = gmail
-                    ? candidates.filter((watch) => route([watch], event))
-                    : [route(candidates, event)];
-                  for (const recipient of recipients) {
-                    if (!recipient) continue;
-                    const current = yield* authorize(recipient);
+                  const recipients = owner
+                    ? [autoRoute(owner, candidates, profiles, event)]
+                    : gmail
+                      ? candidates.filter((watch) => route([watch], event))
+                      : [route(candidates, event)];
+                  for (const proposed of recipients) {
+                    if (!proposed) continue;
+                    let recipient = proposed;
+                    let current = yield* authorize(recipient);
+                    // A profile match is not permission to read a different connection.
+                    if (
+                      owner &&
+                      proposed.routedBy &&
+                      (typeof current === "string" ||
+                        current.binding !== binding ||
+                        current.revision !== live.revision ||
+                        current.partition !== entries[0]!.access.partition)
+                    ) {
+                      recipient = owner;
+                      current = yield* authorize(owner);
+                    }
                     if (
                       typeof current === "string" ||
                       current.binding !== binding ||
@@ -262,7 +283,8 @@ export function makeWorker(
                       current.partition !== entries[0]!.access.partition
                     )
                       return yield* FeedFailure.ofMessage("permission");
-                    const receipt = gmail ? digest(encode([scope, recipient.threadId])) : scope;
+                    const receipt =
+                      gmail && !owner ? digest(encode([scope, recipient.threadId])) : scope;
                     const outcome = yield* store.receive(
                       recipient,
                       receipt,
@@ -366,7 +388,13 @@ export const layer = Layer.effectDiscard(
     let adapters: readonly Adapter[] = [];
     const authorize = Effect.fn("WatchWorker.authorize")(
       function* (watch: WatchRow): Effect.fn.Return<Access | string, unknown> {
-        const shell = yield* threads.getThreadShell(ThreadId.make(watch.threadId));
+        const id = ThreadId.make(watch.threadId);
+        const routed = watch.autoRoute
+          ? (yield* threads.getThreadRecords(id, [])).thread
+          : undefined;
+        if (routed && (!independent(routed) || routed.runtimeMode === "full-access"))
+          return "permission";
+        const shell = routed ?? (yield* threads.getThreadShell(id));
         if (!shell || shell.deletedAt || shell.archivedAt || isProviderNativeSubagentThread(shell))
           return "permission";
         const config = yield* settings.getSettings;

@@ -292,6 +292,12 @@ const watch = Command.make("watch", {
   server: Flag.String("server").pipe(Flag.optional),
   instruction: Flag.String("instruction").pipe(Flag.optional),
   resource: Flag.String("resource").pipe(Flag.optional),
+  autoRoute: Flag.Boolean("auto-route").pipe(
+    Flag.withDefault(false),
+    Flag.withDescription(
+      "Route each event to one eligible specialist, otherwise this bot. Requires --resource.",
+    ),
+  ),
   seconds: Flag.Int("poll-seconds").pipe(
     Flag.optional,
     Flag.withDescription("On save, explicitly allow polling at this interval. Omit for push only."),
@@ -307,6 +313,7 @@ const watch = Command.make("watch", {
         if (flags.operation !== "list") {
           const input = yield* decodeWatchChange({
             operation: flags.operation,
+            autoRoute: flags.autoRoute,
             name: flags.name,
             threadId: bot.threadId,
             server: Option.getOrUndefined(flags.server),
@@ -330,7 +337,7 @@ const watch = Command.make("watch", {
           if (!changed)
             return yield* new ThreadUsageError({
               detail:
-                "Supply an instruction on save, an interval on interval changes, or an existing watch.",
+                "Check the watch and operation. Automatic routing requires a dedicated chat and a resource without another coordinator.",
             });
         }
         yield* printJson(yield* bots.watches.list(flags.name));

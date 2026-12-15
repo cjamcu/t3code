@@ -112,7 +112,11 @@ function tokens(text: string) {
     .split(/[^a-z0-9]+/);
   return new Set(
     words
-      .filter((word) => (word.length >= 4 || word === "nu" || word === "pqr") && !filler.has(word))
+      .filter(
+        (word) =>
+          (word.length >= 4 || word === "nu" || word === "pqr" || word === "aip") &&
+          !filler.has(word),
+      )
       .map((word) => families.find((f) => f.includes(word))?.[0] ?? word),
   );
 }
@@ -146,6 +150,120 @@ export function route(watches: readonly WatchRow[], event: Incoming) {
   return selected;
 }
 
+// Keep mailbox classification local. The ranking consumes headers only, never
+// the message body, the bot's memory or its conversation history.
+const topics = [
+  [
+    "finanzas",
+    "finances",
+    "finance",
+    "financiero",
+    "contabilidad",
+    "bank",
+    "gasto",
+    "factura",
+    "extracto",
+    "saldo",
+    "ahorro",
+    "tarjetas",
+    "presupuesto",
+    "nomina",
+    "ingresos",
+  ],
+  [
+    "soporte",
+    "pqr",
+    "pqrs",
+    "reclamo",
+    "reclamacion",
+    "queja",
+    "clientes",
+    "customers",
+    "suscripcion",
+    "suscripciones",
+    "reembolso",
+  ],
+  ["agenda", "calendario", "calendar", "reunion", "invitacion", "meeting"],
+  ["envio", "logistica", "courier", "mensajeria"],
+  ["airac", "notam", "aip", "aeronauticas", "aeronauticos", "aeronautica"],
+  ["ventas", "sales", "leads", "prospectos", "cotizacion", "cotizaciones"],
+];
+const generic = new Set([
+  "mail",
+  "general",
+  "assistant",
+  "asistente",
+  "proyecto",
+  "equipo",
+  "persona",
+  "personal",
+  "cuenta",
+  "datos",
+  "informacion",
+  "trabajo",
+  "usuario",
+  "usuarios",
+  "mensaje",
+  "mensajes",
+  "acceso",
+  "estado",
+  "cambio",
+  "cambios",
+  "tipo",
+  "responsable",
+  "servicio",
+  "servicios",
+  "control",
+  "gestion",
+  "otros",
+  "otras",
+  "nueva",
+  "nuevas",
+  "check",
+]);
+type Specialist = Pick<WatchRow, "name" | "threadId" | "goal"> & { groupName: string | null };
+export function autoRoute(
+  owner: WatchRow,
+  rules: readonly WatchRow[],
+  profiles: readonly Specialist[],
+  event: Incoming,
+): WatchRow {
+  const explicit = rules.filter((w) => w.id !== owner.id && route([w], event));
+  if (explicit.length) return explicit.length === 1 ? explicit[0]! : owner;
+  const terms = new Set([...event.terms].filter((word) => !generic.has(word)));
+  let best = 0;
+  let winner: Specialist | undefined;
+  for (const p of profiles) {
+    const name = tokens(p.name);
+    const group = tokens(p.groupName ?? "");
+    // The opening paragraph describes the job. Later paragraphs often contain
+    // examples, exclusions and instructions about other specialists.
+    const goal = tokens(p.goal.split(/\n\s*\n/u, 1)[0]!.slice(0, 320));
+    const hasTopic = (words: Set<string>) =>
+      topics.some((family) => family.some((k) => terms.has(k)) && family.some((k) => words.has(k)));
+    const details = overlap(goal, terms);
+    const score =
+      (overlap(name, terms) > 0 ? 100 : 0) +
+      (overlap(group, terms) > 0 ? 80 : 0) +
+      (hasTopic(name) ? 40 : hasTopic(goal) ? 15 : 0) +
+      (details >= 2 ? Math.min(10, details) : 0);
+    if (score > best) {
+      best = score;
+      winner = p;
+    } else if (score === best) winner = undefined;
+  }
+  if (!winner) return owner;
+  return {
+    ...owner,
+    name: winner.name,
+    goal: winner.goal,
+    threadId: winner.threadId,
+    routedBy: owner.name,
+    instruction:
+      "Review the event within your specialty. Alert the user only if relevant. Ask for clarification if the purpose is unclear. Do not make changes.",
+  };
+}
+
 export function decodeEvent(raw: unknown, account: string | undefined): Incoming {
   const obj = fields(raw);
   if (obj.account !== undefined && obj.account !== account) throw FeedFailure.ofMessage("account");
@@ -159,6 +277,7 @@ export function decodeEvent(raw: unknown, account: string | undefined): Incoming
           obj.type,
           obj.category,
           obj.from,
+          obj.to,
           obj.sender,
           obj.summary,
           obj.snippet,
