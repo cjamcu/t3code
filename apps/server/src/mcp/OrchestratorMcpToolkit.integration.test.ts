@@ -222,6 +222,7 @@ describe("orchestrator MCP toolkit", () => {
         // The transcript ends before the parent's wake, so wakes are dropped.
         {
           databaseLayer: layerDatabase,
+          serverConfigLayer: layerConfig.pipe(Layer.orDie),
           continuationRequests: Layer.succeed(
             ProviderContinuationRequests.ProviderContinuationRequests,
             { offer: () => Effect.void, take: Effect.never },

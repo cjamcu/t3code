@@ -948,6 +948,18 @@ it.effect(
       const run = (...args: string[]) =>
         Command.runWith(botCommand, { version: "0.0.0" })([...args, "--base-dir", baseDir]);
       yield* run("create", "triage", "--thread", threadId, "--goal", "Check status");
+      const watch = (op: string, ...args: string[]) =>
+        run("watch", "triage", "--operation", op, "--server", "executor", ...args);
+      yield* watch("save", "--instruction", "Watch invoices");
+      assert.include(String((yield* TestConsole.logLines).at(-1)), '"polling":false');
+      yield* watch("save", "--instruction", "Watch invoices", "--poll-seconds", "300");
+      yield* watch("pause");
+      yield* run("watch", "triage");
+      assert.include(String((yield* TestConsole.logLines).at(-1)), '"status":"paused"');
+      yield* watch("resume");
+      assert.include(String((yield* TestConsole.logLines).at(-1)), '"polling":true');
+      yield* watch("remove");
+      assert.equal(String((yield* TestConsole.logLines).at(-1)), "[]");
       yield* run("signal", "triage", "incident", "--source", "feed", "--event", "ev1");
       assert.equal(sends.length, 0);
       yield* run("configure", "triage", "--source", "feed");

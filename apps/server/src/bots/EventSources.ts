@@ -33,6 +33,7 @@ const families = [
     "bancos",
     "banks",
     "nubank",
+    "nu",
     "bancario",
     "bancaria",
     "bancarios",
@@ -71,7 +72,7 @@ const families = [
     "movimiento",
     "movimientos",
     "transfer",
-    "débito",
+    "debitos",
     "cargo",
     "cobro",
     "facturacion",
@@ -111,7 +112,7 @@ function tokens(text: string) {
     .split(/[^a-z0-9]+/);
   return new Set(
     words
-      .filter((word) => word.length >= 4 && !filler.has(word))
+      .filter((word) => (word.length >= 4 || word === "nu" || word === "pqr") && !filler.has(word))
       .map((word) => families.find((f) => f.includes(word))?.[0] ?? word),
   );
 }

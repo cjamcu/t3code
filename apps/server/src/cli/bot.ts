@@ -1,5 +1,6 @@
 import {
   BotGroup,
+  BotWatchChange,
   BotMemory,
   BotKey,
   BotName,
@@ -282,6 +283,61 @@ const list = Command.make("list", location).pipe(
     withBots(flags, (bots) => bots.list().pipe(Effect.flatMap(printJson))).pipe(report),
   ),
 );
+const decodeWatchChange = Schema.decodeUnknownEffect(BotWatchChange);
+const watch = Command.make("watch", {
+  ...named,
+  operation: Flag.Literals("operation", ["list", ...BotWatchChange.fields.operation.literals]).pipe(
+    Flag.withDefault("list"),
+  ),
+  server: Flag.String("server").pipe(Flag.optional),
+  instruction: Flag.String("instruction").pipe(Flag.optional),
+  resource: Flag.String("resource").pipe(Flag.optional),
+  seconds: Flag.Int("poll-seconds").pipe(
+    Flag.optional,
+    Flag.withDescription("On save, explicitly allow polling at this interval. Omit for push only."),
+  ),
+}).pipe(
+  Command.withDescription(
+    "List or change a local bot's event sources. The server verifies thread access before reading events.",
+  ),
+  Command.withHandler((flags) =>
+    withBots(flags, (bots) =>
+      Effect.gen(function* () {
+        const bot = yield* bots.get(flags.name);
+        if (flags.operation !== "list") {
+          const input = yield* decodeWatchChange({
+            operation: flags.operation,
+            name: flags.name,
+            threadId: bot.threadId,
+            server: Option.getOrUndefined(flags.server),
+            ...(Option.isSome(flags.instruction) ? { instruction: flags.instruction.value } : {}),
+            ...(Option.isSome(flags.resource) ? { resource: flags.resource.value } : {}),
+            ...(Option.isSome(flags.seconds)
+              ? { pollIntervalSeconds: flags.seconds.value, polling: true }
+              : {}),
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ThreadUsageError({
+                  cause,
+                  detail: "Choose a bot with a chat, a server and valid watch settings.",
+                }),
+            ),
+          );
+          const changed = yield* bots.atDestination(input.name, input.threadId, () =>
+            bots.watches.change(input),
+          );
+          if (!changed)
+            return yield* new ThreadUsageError({
+              detail:
+                "Supply an instruction on save, an interval on interval changes, or an existing watch.",
+            });
+        }
+        yield* printJson(yield* bots.watches.list(flags.name));
+      }),
+    ).pipe(report),
+  ),
+);
 const inbox = Command.make("inbox", location).pipe(
   Command.withDescription("List open cases and delivery status."),
   Command.withHandler((flags) =>
@@ -318,6 +374,7 @@ export const botCommand = Command.make("bot").pipe(
     list,
     signal,
     listen,
+    watch,
     inbox,
     resolve,
     retry,
