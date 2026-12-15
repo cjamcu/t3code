@@ -166,6 +166,7 @@ describe("compact shell wire codec", () => {
         rootThreadId: parentId,
       },
       latestRunId: RunId.make("run:latest-1"),
+      latestBotResultAt: t1,
       activeRunId: RunId.make("run:latest-1"),
       status: "running",
       activityRunStatus: "running",

@@ -1,3 +1,4 @@
+import * as BotAccess from "../bots/BotAccess.ts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -392,8 +393,14 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   ) {
     const authorization = request.headers.authorization;
     const token = parseBearerToken(request) ?? "";
+    const provider = yield* registry.resolve(token);
+    if (
+      registry.restrictedBots === true &&
+      (!provider?.thread.botPrincipal || provider.client || provider.thread.subagent)
+    )
+      return HttpServerResponse.empty({ status: 403, headers: { "cache-control": "no-store" } });
     const invocation =
-      (yield* registry.resolve(token)) ??
+      provider ??
       (Option.isSome(clients) && token.length > 0
         ? yield* clients.value.authenticate(request)
         : undefined);
@@ -428,7 +435,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     // A hung forge CLI must not hold the request past the client's connect timeout, and an
     // abandoned wait must not interrupt the lookup, or every retry starts it over.
     const forge =
-      limited.thread === undefined
+      limited.thread === undefined || limited.thread.botPrincipal
         ? undefined
         : yield* Cache.get(forgeOfThread, limited.thread.threadId).pipe(
             Effect.forkIn(lookupScope),
@@ -1089,6 +1096,7 @@ const HANDOFF_TOOLS: ReadonlySet<string> = new Set([
   "t3_bot_create",
   "t3_bot_start",
   "t3_bot_case",
+  "t3_bot_route",
   "t3_bot_send",
   "t3_thread_send",
   "t3_thread_send_attachments",
@@ -1646,23 +1654,58 @@ export const layerDeviceToolkit = Layer.mergeAll(
   layerDeviceScreenshotRegistration,
 );
 
+// Global visibility guards every dispatch including raw registrations, deferred tools
+// and future tools. A refused call looks like an unregistered tool, even with an exact ID.
+const botVisibility = McpServer.visibility(
+  ({ method, target, payload }) =>
+    Effect.withFiber((fiber) => {
+      const scope = Context.getOrUndefined(
+        fiber.context,
+        McpInvocationContext.McpInvocationContext,
+      );
+      const principal = scope?.thread?.botPrincipal;
+      if (target === "t3_bot_memory") {
+        const owner = principal ?? scope?.thread?.memoryPrincipal;
+        return Effect.succeed(
+          !!owner &&
+            !scope?.client &&
+            !scope?.thread?.subagent &&
+            owner.threadId === scope?.thread?.threadId &&
+            !!scope.thread.botMemory &&
+            (method === "tools/list" || method === "tools/call"),
+        );
+      }
+      if (!principal) return Effect.succeed(true);
+      return Effect.succeed(
+        !scope.client &&
+          !scope.thread?.subagent &&
+          principal.threadId === scope.thread?.threadId &&
+          BotAccess.permits(principal, method, target, payload),
+      );
+    }),
+  { global: true },
+);
+
 /**
  * `McpServer` for in-process calls, which provide `McpInvocationContext`
  * around `callTool` as the auth middleware does for each /mcp request.
  */
-export const layerInProcessMcpServer = McpServer.middleware<{
-  provides: McpInvocationContext.McpInvocationContext;
-}>()(
-  (effect) =>
-    Effect.flatMap(
-      Effect.serviceOption(McpInvocationContext.McpInvocationContext),
-      Option.match({
-        onNone: () => Effect.die("Provide McpInvocationContext around the in-process MCP call."),
-        onSome: (scope) =>
-          Effect.provideService(effect, McpInvocationContext.McpInvocationContext, scope),
-      }),
-    ),
-  { global: true },
+export const layerInProcessMcpServer = Layer.merge(
+  botVisibility,
+  McpServer.middleware<{
+    provides: McpInvocationContext.McpInvocationContext;
+  }>()(
+    (effect) =>
+      Effect.flatMap(
+        Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+        Option.match({
+          onNone: () => Effect.die("Provide McpInvocationContext around the in-process MCP call."),
+          onSome: (scope) =>
+            Effect.provideService(effect, McpInvocationContext.McpInvocationContext, scope),
+        }),
+      ),
+    { global: true },
+  ),
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
 export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
@@ -1672,8 +1715,20 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
     path: MCP_HTTP_PATH,
     protocols: mcpProtocols,
     allowSessionTermination: true,
-    registrations,
+    registrations: Layer.merge(botVisibility, registrations),
   }).pipe(Layer.provide(layerMcpAuthMiddleware));
+
+const layerHandoffGuard = Layer.effect(
+  McpToolAccess.HandoffGuard,
+  Effect.map(OrchestratorMcpService.OrchestratorMcpService, (service) => ({
+    applies: (name: string, args: unknown) =>
+      name !== "t3_bot_route" &&
+      (HANDOFF_TOOLS.has(name) ||
+        isInputTargetHandoff(name, args) ||
+        hasAction(RESULT_TARGET_ACTIONS, name, args)),
+    check: service.refuseReroute,
+  })),
+).pipe(Layer.provide(OrchestratorMcpService.layer));
 
 /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(
@@ -1694,7 +1749,7 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
-);
+).pipe(Layer.provide(layerHandoffGuard));
 
 const enabledWhenFallbackClient = {
   protocolVersion: "2025-06-18",

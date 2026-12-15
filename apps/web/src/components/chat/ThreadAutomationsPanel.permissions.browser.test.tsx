@@ -49,11 +49,15 @@ async function setup() {
   await using stack = new AsyncDisposableStack();
   const screen = stack.use(await renderUi(null));
   const container = screen.container;
-  async function renderPanel() {
+  async function renderPanel(botName?: string) {
     await act(
       async () =>
         await screen.rerender(
-          <ThreadAutomationsPanel environmentId={environmentId} threadId={threadId} />,
+          <ThreadAutomationsPanel
+            environmentId={environmentId}
+            threadId={threadId}
+            {...(botName ? { botName } : {})}
+          />,
         ),
     );
   }
@@ -64,11 +68,23 @@ async function setup() {
   const environment = stack.move();
   return { renderPanel, byLabel, [Symbol.asyncDispose]: () => environment.disposeAsync() };
 }
-it.each([true, false])("runs scheduled work only with task permission (%s)", async (allowed) => {
-  await using fixture = await setup();
-  const { renderPanel, byLabel } = fixture;
-  state.allowed = allowed;
-  await renderPanel();
-  await act(async () => byLabel("Run Daily review now").click());
-  expect(state.run).toHaveBeenCalledTimes(allowed ? 1 : 0);
-});
+it.each([true, false])(
+  "runs or pauses scheduled work only with task permission (%s)",
+  async (allowed) => {
+    await using fixture = await setup();
+    const { renderPanel, byLabel } = fixture;
+    state.allowed = allowed;
+    await renderPanel();
+    await act(async () => byLabel("Run Daily review now").click());
+    expect(state.run).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    await renderPanel("Support");
+    await act(async () => byLabel("Pause Daily review").click());
+    expect(state.toggle).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    if (allowed) {
+      expect(state.toggle).toHaveBeenCalledWith({
+        environmentId,
+        input: { id: task.id, enabled: false },
+      });
+    }
+  },
+);

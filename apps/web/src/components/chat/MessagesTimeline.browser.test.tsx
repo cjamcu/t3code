@@ -1171,6 +1171,178 @@ describe("MessagesTimeline messages", () => {
     expect((globalThis as { __t3Xss?: number }).__t3Xss).toBeUndefined();
   });
 
+  it("keeps compaction details in the bot chat and leaves failures visible", async () => {
+    const compaction = (status: string, summary?: string) =>
+      deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: [
+          v2Item("compaction", {
+            status,
+            driver: null,
+            summary,
+            beforeTokenCount: 10000,
+            afterTokenCount: 1000,
+            updatedAt: DateTime.makeUnsafe(CREATED_AT),
+          }),
+        ],
+        optimisticMessages: [],
+      });
+    await using screen = await renderTimeline(compaction("completed"), { botName: "Coordinador" });
+    const details = screen.container.querySelector("details")!;
+    expect(details.open).toBe(false);
+    await click(details.querySelector("summary")!);
+    expect(details.open).toBe(true);
+    expect(details.querySelector('[role="separator"]')).toBeTruthy();
+    await screen.rerender(
+      <MessagesTimeline
+        {...baseProps()}
+        timelineEntries={compaction("failed", "No se pudo compactar")}
+        botName="Coordinador"
+      />,
+    );
+    expect(screen.container.querySelector("details")).toBeNull();
+    expect(screen.text()).toContain("No se pudo compactar");
+  });
+
+  it.each(["showAll", "zen"] as const)(
+    "shows a bot background result inline as inert text on mobile (%s)",
+    async (toolCallVisibility) => {
+      __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, toolCallVisibility });
+      using _restore = {
+        [Symbol.dispose]: () => __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS),
+      };
+      const message = "Entrega el viernes. <a href='https://example.invalid'>Revisar</a>";
+      await using screen = await renderTimeline(
+        deriveTimelineEntriesFromVisibleTurnItems({
+          visibleTurnItems: [
+            v2Item("system_notice", {
+              botResult: true,
+              title: "Resultado · Compras",
+              updatedAt: DateTime.makeUnsafe(CREATED_AT),
+              message,
+            }),
+          ],
+          optimisticMessages: [],
+        }),
+      );
+      screen.container.style.width = "390px";
+      expect(screen.text()).toContain("Resultado · Compras");
+      expect(screen.text()).toContain(message);
+      expect(screen.container.querySelector("a")).toBeNull();
+      expect(screen.container.scrollWidth).toBeLessThanOrEqual(screen.container.clientWidth);
+    },
+  );
+
+  it("shows native reply cards only in a bot chat, and never text from outside the thread", async () => {
+    const user = (id: string, runId: string, text: string, ordinal: number, replyTo?: string) =>
+      v2Item("user_message", {
+        id,
+        runId,
+        ordinal,
+        messageId: id,
+        text,
+        attachments: [],
+        inputIntent: "turn_start",
+        createdBy: "user",
+        creationSource: "web",
+        updatedAt: DateTime.makeUnsafe(CREATED_AT),
+        ...(replyTo ? { replyTo } : {}),
+      });
+    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        user("m-1", "run-1", "Revisa el inventario", 0),
+        user("m-2", "run-2", "¿Y lo del otro chat?", 1, "from-another-thread"),
+        v2Item("assistant_message", {
+          id: "a-1",
+          runId: "run-1",
+          ordinal: 2,
+          messageId: "a-1",
+          text: "Inventario revisado.",
+          streaming: false,
+          updatedAt: DateTime.makeUnsafe(CREATED_AT),
+        }),
+      ],
+      optimisticMessages: [],
+    });
+    const onBotReply = vi.fn();
+    await using screen = await renderTimeline(entries, { onBotReply });
+    const unavailable = screen.container.querySelector('[data-bot-reply-card="unavailable"]');
+    expect(unavailable?.textContent).toBe("Original not available");
+    // A late answer to an earlier question carries a card back to that question.
+    expect(screen.container.querySelector('[data-bot-reply-card="m-1"]')?.textContent).toContain(
+      "Revisa el inventario",
+    );
+    await click(screen.buttons("Reply to this message")[0]!);
+    expect(onBotReply).toHaveBeenCalledWith({
+      messageId: "m-1",
+      author: "user",
+      text: "Revisa el inventario",
+    });
+    await screen.rerender(<MessagesTimeline {...baseProps()} timelineEntries={entries} />);
+    expect(screen.container.querySelector("[data-bot-reply-card]")).toBeNull();
+    expect(screen.buttons("Reply to this message")).toHaveLength(0);
+  });
+
+  it("links a steer's answer to the steer and a wake's answer to the request that launched it", async () => {
+    const at = DateTime.makeUnsafe(CREATED_AT);
+    const user = (
+      id: string,
+      runId: string,
+      text: string,
+      ordinal: number,
+      inputIntent: "turn_start" | "steer" | "parallel" = "turn_start",
+    ) =>
+      v2Item("user_message", {
+        id,
+        runId,
+        ordinal,
+        messageId: id,
+        text,
+        attachments: [],
+        inputIntent,
+        createdBy: "user",
+        creationSource: "web",
+        updatedAt: at,
+      });
+    const answer = (id: string, runId: string, text: string, ordinal: number) =>
+      v2Item("assistant_message", {
+        id,
+        runId,
+        ordinal,
+        messageId: id,
+        text,
+        streaming: false,
+        updatedAt: at,
+      });
+    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        user("a", "run-1", "Calcula la suma", 0),
+        user("b", "run-1", "Inventa una capital", 1, "steer"),
+        answer("b-answer", "run-1", "Brimolda", 2),
+        user("p", "run-1", "Inventa un río", 3, "parallel"),
+        answer("a-direct", "run-1", "Sigo calculando", 4),
+        v2Item("notification", {
+          id: "wake",
+          runId: "run-2",
+          ordinal: 5,
+          source: { kind: "command" },
+          sourceRunId: "run-1",
+          outcome: "completed",
+          summary: "Command finished",
+          updatedAt: at,
+        }),
+        answer("a-answer", "run-2", "El resultado es 42", 6),
+      ],
+      optimisticMessages: [],
+    });
+    await using screen = await renderTimeline(entries, { onBotReply: vi.fn() });
+    const cards = [...screen.container.querySelectorAll("[data-bot-reply-card]")].map((card) =>
+      card.getAttribute("data-bot-reply-card"),
+    );
+    // The steer's answer sits right under the steer, so it needs no card. After the parallel
+    // message, the run's own answer still points to the steer, and the wake to the request.
+    expect(cards).toEqual(["b", "a"]);
+  });
+
   it("renders sanitized raw HTML in assistant messages", async () => {
     await using screen = await renderTimeline([
       message(

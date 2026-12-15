@@ -1,4 +1,5 @@
 import { readAloudController } from "../../speech/readAloud";
+import { buildBotReplyIndex, type TimelineBotReplies } from "./botReplies.logic";
 import { setReadAloudRevealer } from "../../speech/readAloudHighlight";
 import { readAloudSourceAt } from "../../speech/readAloudHighlight";
 import { toastReadAloudError } from "./ReadAloudButton";
@@ -276,6 +277,8 @@ interface MessagesTimelineProps {
   getShortcutContext?: (target?: EventTarget | null) => ShortcutMatchContext;
   onAskAssistantTextInSideChat?: (citation: AssistantCitation) => boolean;
   onReplyToResponse?: TimelineRowSharedState["onReplyToResponse"];
+  /** Set in bot chats: replies are native, by message ID. */
+  onBotReply?: TimelineBotReplies["reply"] | undefined;
   isWorking: boolean;
   /** The thread is catching up from a cached copy, whose working state may be stale. */
   syncing?: boolean;
@@ -417,6 +420,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   getShortcutContext,
   onAskAssistantTextInSideChat,
   onReplyToResponse,
+  onBotReply,
   isWorking,
   syncing = false,
   runlessWorkActive = false,
@@ -686,6 +690,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   // The marker stops the O(entries) fold lookup once the entry is found, since
   // the href stays in the URL after the citation settles.
   const [citationExpandedFor, setCitationExpandedFor] = useState<string | null>(null);
+  const [botReplyHighlight, setBotReplyHighlight] = useState<MessageId | null>(null);
   // Back/Forward can restore an earlier activation key, so the marker clears
   // between activations and a revisit opens the fold again.
   if (!citationRequest && citationExpandedFor !== null) setCitationExpandedFor(null);
@@ -1453,7 +1458,32 @@ const ConversationTimeline = memo(function ConversationTimeline({
       .filter(isVisiblePendingApproval)
       .map((approval) => [approval.requestId, approval]),
   );
+  const botReplyIndex = onBotReply ? buildBotReplyIndex(rows) : null;
+  const botReplies: TimelineBotReplies | undefined =
+    onBotReply && botReplyIndex
+      ? {
+          index: botReplyIndex,
+          highlighted: botReplyHighlight,
+          reply: onBotReply,
+          jump: (messageId) => {
+            const quote = botReplyIndex.quotes.get(messageId);
+            if (!quote) return;
+            navigateTimeline();
+            void listRef.current?.scrollToIndex({
+              index: quote.rowIndex,
+              animated: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+              viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
+            });
+            setBotReplyHighlight(messageId);
+            window.setTimeout(
+              () => setBotReplyHighlight((current) => (current === messageId ? null : current)),
+              1600,
+            );
+          },
+        }
+      : undefined;
   const sharedState: TimelineRowSharedState = {
+    botReplies,
     pendingApprovals: pendingApprovalsByRequestId,
     respondingRequestIds,
     canOperateThread,
@@ -1776,13 +1806,27 @@ const ConversationTimeline = memo(function ConversationTimeline({
           data-timeline-root="true"
         >
           <AudioPreviewUnmountContext value={onAudioUnmount}>
-            <TimelineRowContent row={item} />
+            {botName &&
+            item.kind === "context-compaction" &&
+            item.compacted &&
+            !item.active &&
+            !item.failed ? (
+              <details key={item.id} className="py-1 text-xs text-muted-foreground">
+                <summary className="w-fit cursor-pointer rounded px-1 hover:text-foreground">
+                  <T>Details</T>
+                </summary>
+                <TimelineRowContent row={item} />
+              </details>
+            ) : (
+              <TimelineRowContent row={item} />
+            )}
           </AudioPreviewUnmountContext>
         </div>
       </div>
     </TimelineRowCtx>
   );
   const listExtraData = {
+    botName,
     identity: listIdentityKey,
     rowCount: rows.length,
     sharedState,

@@ -15,6 +15,7 @@ import * as Stream from "effect/Stream";
 import * as Stdio from "effect/Stdio";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 
+import * as BotAccess from "../bots/BotAccess.ts";
 import * as Bots from "../bots/Bots.ts";
 import { baseDirFlag, resolveCliAuthConfig } from "./config.ts";
 import { printJson, reportThreadErrors, ThreadUsageError, withThreadTools } from "./thread.ts";
@@ -28,6 +29,10 @@ const withBots = Effect.fn("cli.bot.withBots")(function* <A, E, R>(
     quietLogs: true,
     prepareDirectories: false,
   });
+  if (yield* BotAccess.restricted(config.stateDir))
+    return yield* new ThreadUsageError({
+      detail: "Bot CLI access is disabled for this restricted profile.",
+    });
   return yield* Bots.withStore(config.stateDir, run);
 });
 

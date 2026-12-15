@@ -1,3 +1,5 @@
+import type { MemoryHost } from "../bots/BotMemory.ts";
+import type { Principal } from "../bots/BotAccess.ts";
 import {
   type AgentFeedbackMode,
   type AuthMcpClientAccess,
@@ -30,6 +32,15 @@ const ALL_MCP_CAPABILITIES = [
 export type McpCapability = (typeof ALL_MCP_CAPABILITIES)[number];
 
 export interface McpThreadCaller {
+  /** Bound by the server at credential issuance. Never decoded from tool input. */
+  readonly botPrincipal?: Principal;
+  /** Supplied by a restricted evaluation profile, or by basic memory in an ordinary one. */
+  readonly botMemory?: Pick<MemoryHost["Service"], "request">;
+  /**
+   * Basic memory only: the dedicated bot chat this credential was issued to.
+   * Binds fact access and user-requested activation to this bot.
+   */
+  readonly memoryPrincipal?: Principal;
   readonly threadId: ThreadId;
   readonly providerSessionId: string;
   readonly providerInstanceId: ProviderInstanceId;

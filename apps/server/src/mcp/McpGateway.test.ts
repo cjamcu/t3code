@@ -219,6 +219,23 @@ const scopeOf = (threadId: ThreadId, providerSessionId: string): McpThreadInvoca
 /** Session bearers as the registry would resolve them. */
 const sessions = new Map<string, McpThreadInvocationScope>([
   ["session-a", scopeOf(threadA, "credential-a")],
+  [
+    "restricted",
+    {
+      ...scopeOf(threadA, "credential-a"),
+      thread: {
+        ...scopeOf(threadA, "credential-a").thread,
+        botPrincipal: {
+          owner: "fixture",
+          botId: "bot",
+          generation: 1,
+          revision: 1,
+          name: "Private",
+          threadId: threadA,
+        },
+      },
+    },
+  ],
   ["session-b", scopeOf(threadB, "credential-b")],
   // Still resolves, but thread A has since been given credential-a.
   ["session-a-old", scopeOf(threadA, "credential-a-old")],
@@ -548,6 +565,9 @@ it.live("refuses every request it can't tie to the routed session and current se
     // No resource metadata: the agent must not start its own sign-in against the upstream.
     assert.notInclude(unauthenticated.headers.get("www-authenticate") ?? "", "resource_metadata");
     assert.strictEqual(yield* status(handler, "/mcp/up/logs", { bearer: "made-up" }), 401);
+    // Even an exact routed thread and credential pair cannot confer this grant on a bot.
+    assert.strictEqual(yield* status(handler, "/mcp/up/logs", { bearer: "restricted" }), 401);
+    assert.strictEqual(upstream.hits.length, 0);
     assert.strictEqual(yield* status(handler, "/mcp/up/logs", { bearer: "session-b" }), 404);
     assert.strictEqual(yield* status(handler, "/mcp/up/logs", { bearer: "session-a-old" }), 404);
     assert.strictEqual(yield* status(handler, "/mcp/up/docs", { bearer: "session-a" }), 404);

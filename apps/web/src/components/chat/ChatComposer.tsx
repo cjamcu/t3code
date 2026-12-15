@@ -1,4 +1,5 @@
 import { copySnapshot } from "./copySnapshot";
+import { botReplyKey, useBotReplyStore } from "../../botReplyStore";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { recordingFile } from "../files/voiceWaveform";
 import { VoiceInputSetup } from "./VoiceInputSetup";
@@ -248,6 +249,7 @@ import type {
   OrchestrationV2Run,
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
+import { BOT_PROJECT_ID } from "@t3tools/contracts";
 import { threadContextAttachment } from "~/lib/threadContextAttachment";
 import {
   type ComposerCommandItem,
@@ -1500,7 +1502,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (approval) => !heldRequestIds.has(approval.requestId),
   )
     ? "steer"
-    : settings.followUpBehavior;
+    : // A bot chat answers an independent message beside the running one, so Enter queues it
+      // for the server to hand to a worker. The steer shortcut still steers.
+      activeProjectId === BOT_PROJECT_ID
+      ? "queue"
+      : settings.followUpBehavior;
   const composerSuggestionsVisible = composerMenuOpen;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
   const activePendingUserInput = pendingUserInputs[0] ?? null;
@@ -3248,6 +3254,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // An open question owns the space above the composer. Only a machine problem,
   // which is why an answer could not go through, stays beside it.
   const replyTo = composerDraft?.replyTo ?? null;
+  const botReplyTarget =
+    typeof composerDraftTarget === "string"
+      ? null
+      : botReplyKey(composerDraftTarget.environmentId, composerDraftTarget.threadId);
+  const pendingBotReply = useBotReplyStore((state) =>
+    botReplyTarget ? (state.pending[botReplyTarget] ?? null) : null,
+  );
   // A send waits for compressing images, so they count as attached.
   const holdsNoAttachedContext =
     composerImages.length + composerFiles.length + allPreparingComposerImages.length === 0 &&
@@ -3272,6 +3285,27 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     holdsNoAttachedContext &&
     parseCodexFeedbackCommand(composerSendState.trimmedPrompt) !== null;
   const draftRunsLocally = commandRunsLocally || feedbackRunsLocally;
+  const botReplyItems: readonly ComposerBannerStackItem[] =
+    pendingBotReply && botReplyTarget
+      ? [
+          {
+            id: "bot-reply-to",
+            variant: "default",
+            icon: <ReplyIcon />,
+            title:
+              pendingBotReply.author === "user"
+                ? gt`Replying to your message`
+                : gt`Replying to the bot`,
+            description: (
+              <span className="line-clamp-2 wrap-anywhere" data-bot-reply-pending="">
+                {pendingBotReply.text}
+              </span>
+            ),
+            dismissLabel: gt`Cancel reply`,
+            onDismiss: () => useBotReplyStore.getState().setPending(botReplyTarget, null),
+          },
+        ]
+      : [];
   const replyBannerItems: readonly ComposerBannerStackItem[] = replyTo
     ? [
         {
@@ -3303,10 +3337,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     : [];
   const bannerItems: readonly ComposerBannerStackItem[] =
     runtimeModeCeilingDenial === undefined || activePendingProgress
-      ? [...props.bannerItems, ...replyBannerItems]
+      ? [...props.bannerItems, ...replyBannerItems, ...botReplyItems]
       : [
           ...props.bannerItems,
           ...replyBannerItems,
+          ...botReplyItems,
           {
             id: "managed-runtime-mode",
             variant: "warning",

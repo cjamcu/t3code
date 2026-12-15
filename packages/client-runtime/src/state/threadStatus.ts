@@ -46,10 +46,17 @@ export function hasUnseenCompletion(thread: ThreadUnseenCompletionInput): boolea
   }
   // A scheduled check that said nothing has no result to mark Done.
   if (thread.source?.latestRunQuiet === true) return false;
+  return isUnseenSinceVisit(completedAt, thread.lastVisitedAt);
+}
+
+export function isUnseenSinceVisit(
+  completedAt: string,
+  lastVisitedAt: string | null | undefined,
+): boolean {
   const completedAtMs = Date.parse(completedAt);
   if (Number.isNaN(completedAtMs)) return false;
-  if (!thread.lastVisitedAt) return false;
-  const lastVisitedAtMs = Date.parse(thread.lastVisitedAt);
+  if (!lastVisitedAt) return false;
+  const lastVisitedAtMs = Date.parse(lastVisitedAt);
   if (Number.isNaN(lastVisitedAtMs)) return true;
   return completedAtMs > lastVisitedAtMs;
 }

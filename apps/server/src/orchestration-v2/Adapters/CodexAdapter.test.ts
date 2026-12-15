@@ -1468,6 +1468,69 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("confines the bot startup to local read-only tools", () =>
+    Effect.gen(function* () {
+      const { controller, thread } = yield* openCodexHarness({
+        scenario: "bot-review",
+        runtimePolicy: {
+          botReview: true,
+          runtimeMode: "approval-required",
+          approvalPolicy: "never",
+          sandboxPolicy: { type: "readOnly", networkAccess: false },
+        },
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) =>
+            method === "config/read"
+              ? Effect.succeed({
+                  config: { mcp_servers: { mail: { command: "mail" } } },
+                  origins: {},
+                })
+              : fallback(),
+        },
+      });
+      yield* thread.turn("Review");
+      const launch = controller.requests().find((x) => x.method === "thread/start")?.params as {
+        config: Record<string, unknown>;
+      };
+      assert.equal(launch.config["mcp_servers.mail.enabled"], false);
+      assert.equal(launch.config["features.multi_agent"], false);
+      assert.equal(launch.config["features.apps"], false);
+      assert.isUndefined(launch.config["mcp_servers.t3-code"]);
+      const start = controller.requests().find((x) => x.method === "turn/start")?.params as {
+        sandboxPolicy: { type: string };
+        approvalPolicy: string;
+      };
+      assert.equal(start.sandboxPolicy.type, "readOnly");
+      assert.equal(start.approvalPolicy, "never");
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("blocks the bot startup when an inherited MCP cannot be disabled", () =>
+    Effect.gen(function* () {
+      const failure = yield* Effect.flip(
+        openCodexHarness({
+          scenario: "unresolved-bot-review",
+          runtimePolicy: {
+            botReview: true,
+            runtimeMode: "approval-required",
+            approvalPolicy: "never",
+            sandboxPolicy: { type: "readOnly", networkAccess: false },
+          },
+          client: {
+            onRequest: (method, _params, _ctrl, fallback) =>
+              method === "config/read"
+                ? Effect.succeed({
+                    config: { mcp_servers: { "dotted.name": { command: "mail" } } },
+                    origins: {},
+                  })
+                : fallback(),
+          },
+        }),
+      );
+      assert.equal(failure._tag, "ProviderAdapterEnsureThreadError");
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("adds session MCP servers, stdio thread ids, user MCP servers and skill switches", () =>
     Effect.gen(function* () {
       const scenario = "launch-mcp-servers";

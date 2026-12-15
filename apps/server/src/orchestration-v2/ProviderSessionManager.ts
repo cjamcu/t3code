@@ -590,6 +590,13 @@ export const layerWithOptions = (
           );
       const agentAccessSettings = Effect.fn("ProviderSessionManagerV2.agentAccessSettings")(
         function* (threadId: ThreadId) {
+          if (mcpSessionRegistry.restrictedBots === true)
+            return {
+              mcpProject: undefined,
+              browser: false,
+              device: false,
+              tools: EMPTY_MCP_PROVIDER_SESSION_TOOLS,
+            };
           if (Option.isNone(serverSettings))
             return {
               mcpProject: undefined,
@@ -2223,6 +2230,7 @@ export const layerWithOptions = (
         readonly providerSessionId: ProviderSessionId;
         readonly threadId: ThreadId;
         readonly providerInstanceId: ProviderInstanceId;
+        readonly botReview?: boolean;
       }) =>
         Effect.suspend(() => {
           let attachedTo: ProviderAdapter.ProviderAdapterSessionRuntime | undefined;
@@ -2241,7 +2249,18 @@ export const layerWithOptions = (
               Effect.tap((runtime) => Effect.sync(() => (attachedTo = runtime))),
               Effect.uninterruptible,
             );
-            if (attached !== undefined) {
+            // A first review can attach to a shared session without an MCP credential.
+            // Only a later ordinary open for this same chat may provision its tools.
+            const currentEntry = (yield* Ref.get(sessions)).get(
+              sessionKey(input.providerSessionId),
+            );
+            if (
+              !input.botReview &&
+              (attached !== undefined ||
+                (input.botReview === false &&
+                  currentEntry?.attachedThreadIds.has(input.threadId) &&
+                  !currentEntry.mcpCredentialIdByThread.has(input.threadId)))
+            ) {
               const prepared = yield* prepareMcpSession(input.threadId, input.providerInstanceId);
               preparedForCleanup = prepared;
               if (prepared.mcpCredentialId !== undefined) {
@@ -2263,6 +2282,8 @@ export const layerWithOptions = (
                   yield* mcpGateway.value.revokeCredential(mcpCredentialId);
                 }
               }
+            }
+            if (attached !== undefined) {
               const entry = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
               if (entry !== undefined) {
                 yield* withActivityError(
@@ -3591,6 +3612,16 @@ export const layerWithOptions = (
           sessionOpen.withLock(
             input.providerSessionId,
             Effect.gen(function* () {
+              // No existing adapter guarantees isolation from host files or inherited
+              // provider state. Fail before any path probe, attach, credential or resume.
+              if (mcpSessionRegistry.restrictedBots === true) {
+                return yield* new ProviderSessionOpenError({
+                  instanceId: input.modelSelection.instanceId,
+                  providerSessionId: input.providerSessionId,
+                  cause:
+                    "Restricted profiles require an isolated provider. No eligible adapter is available.",
+                });
+              }
               const cwd = input.runtimePolicy.cwd;
               if (cwd !== null) {
                 const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(
@@ -3626,6 +3657,7 @@ export const layerWithOptions = (
                   providerSessionId: input.providerSessionId,
                   threadId: input.threadId,
                   providerInstanceId: existing.runtime.instanceId,
+                  botReview: input.runtimePolicy.botReview === true,
                 });
                 yield* touchActivity(input.providerSessionId);
                 return existing.exposedRuntime;
@@ -3633,10 +3665,9 @@ export const layerWithOptions = (
 
               const adapter = yield* lookupAdapter(target);
               yield* checkDriver(target, adapter.driver);
-              const prepared = yield* prepareMcpSession(
-                input.threadId,
-                input.modelSelection.instanceId,
-              );
+              const prepared: PreparedMcpCredential = input.runtimePolicy.botReview
+                ? { mcpCredentialId: undefined, issued: false }
+                : yield* prepareMcpSession(input.threadId, input.modelSelection.instanceId);
               const mcpCredentialId = prepared.mcpCredentialId;
               let reservationDropped = mcpCredentialId === undefined;
               const dropReservation = Effect.sync(() => {

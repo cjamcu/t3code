@@ -1703,6 +1703,8 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
    * the workflow's opening instead and keep the script behind a disclosure.
    */
   workflowScript: Schema.optional(Schema.Boolean),
+  /** The earlier message in this thread this one answers. The server checks it is in the thread. */
+  replyTo: Schema.optionalKey(MessageId),
   id: MessageId,
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
@@ -1967,6 +1969,8 @@ export const OrchestrationV2UserMessageInputIntent = Schema.Literals([
   "queued_turn",
   "steer",
   "promoted_queued_to_steer",
+  /** Answered by a bot worker beside the active run; never delivered to that run's provider. */
+  "parallel",
 ]);
 export type OrchestrationV2UserMessageInputIntent =
   typeof OrchestrationV2UserMessageInputIntent.Type;
@@ -2179,6 +2183,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       linkedSender: Schema.optional(OrchestrationV2LinkedSender),
       idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
       workflowScript: OrchestrationV2ConversationMessage.fields.workflowScript,
+      replyTo: OrchestrationV2ConversationMessage.fields.replyTo,
       freshContext: OrchestrationV2Run.fields.freshContext,
       inputIntent: OrchestrationV2UserMessageInputIntent,
       text: Schema.String,
@@ -2307,6 +2312,10 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       message: Schema.String,
       level: Schema.optional(OrchestrationV2SystemNoticeLevel),
       mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
+      botResult: Schema.optionalKey(Schema.Literal(true)),
+      /** A bot answer's own message, so a later message can reply to it. */
+      messageId: Schema.optionalKey(MessageId),
+      replyTo: Schema.optionalKey(MessageId),
     }),
     Schema.Struct({
       ...base,
@@ -2713,6 +2722,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   latestRunBackgroundWake: Schema.optional(Schema.Boolean),
   /** The latest run is a completed scheduled task run with no reply. Absent from older servers. */
   latestRunQuiet: Schema.optional(Schema.Boolean),
+  /** A visible background result can arrive on an earlier run, even while another is active. */
+  latestBotResultAt: Schema.optional(Schema.DateTimeUtc),
   activeRunId: Schema.NullOr(RunId),
   activityRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   activityRunStatus: Schema.optional(
@@ -2809,6 +2820,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   latestRunStopRequested: OrchestrationV2ThreadShell.fields.latestRunStopRequested,
   latestRunBackgroundWake: OrchestrationV2ThreadShell.fields.latestRunBackgroundWake,
   latestRunQuiet: OrchestrationV2ThreadShell.fields.latestRunQuiet,
+  latestBotResultAt: OrchestrationV2ThreadShell.fields.latestBotResultAt,
   activeRunId: Schema.optionalKey(OrchestrationV2ThreadShell.fields.activeRunId),
   activityRunStartedAt: OrchestrationV2ThreadShell.fields.activityRunStartedAt,
   activityRunStatus: OrchestrationV2ThreadShell.fields.activityRunStatus,
@@ -3840,6 +3852,8 @@ export const OrchestrationV2Command = Schema.Union([
     messageId: MessageId,
     text: Schema.String,
     context: Schema.optional(OrchestrationMessageContext),
+    /** Only the ID travels; the server checks it names a message in this thread. */
+    replyTo: Schema.optionalKey(MessageId),
     attachments: Schema.Array(ChatAttachment),
     titleSeed: Schema.optional(TrimmedNonEmptyString),
     modelSelection: Schema.optional(ModelSelection),

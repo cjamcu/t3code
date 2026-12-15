@@ -8,6 +8,7 @@ import {
 import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type EnvironmentId,
+  type OrchestrationV2TurnItem,
   type ThreadId,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -64,6 +65,7 @@ import { useEnvironmentQuerySelector } from "../../state/query";
 import { useTurnItemDetail } from "../../state/queries";
 import { workEntryDisplayLabel, workEntryReadOutput } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
+import { BotReplyButton, BotReplyCard, useBotReplyHighlight } from "./BotReplyCard";
 import type { MessageResolver } from "~/i18n/messages";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { FetchedToolOutput, TurnItemDetailStatus, V2ItemInspector } from "./V2ItemInspector";
@@ -464,6 +466,9 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     item?.type === "approval_request" ? ctx.pendingApprovals.get(item.requestId) : undefined;
   if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
   const notice = workEntry.structuredPayload;
+  if (notice?.type === "system_notice" && notice.botResult) {
+    return <BotResultNotice notice={notice} />;
+  }
   // The sign-in that finishes a server an agent added for the user; other notices stay rows.
   if (
     notice?.type === "system_notice" &&
@@ -991,5 +996,37 @@ function NotifiedSubagentOpenButton(props: {
     >
       <T>Open subagent</T>
     </InlineButton>
+  );
+}
+
+function BotResultNotice({
+  notice,
+}: {
+  notice: Extract<OrchestrationV2TurnItem, { type: "system_notice" }>;
+}) {
+  const highlighted = useBotReplyHighlight(notice.messageId);
+  return (
+    <section
+      data-v2-item-type="system_notice"
+      data-bot-reply-target={notice.messageId}
+      className={cn(
+        "group my-2 min-w-0 rounded-e-lg border-l-2 border-primary/40 pl-3",
+        highlighted && "ring-2 ring-primary/50",
+      )}
+    >
+      <div className="flex items-center gap-1">
+        <div className="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
+          {notice.title}
+        </div>
+        {notice.messageId ? (
+          <BotReplyButton messageId={notice.messageId} author="assistant" text={notice.message} />
+        ) : null}
+      </div>
+      {notice.replyTo ? <BotReplyCard messageId={notice.replyTo} className="mt-1" /> : null}
+      {/* Render returned data as text, never as markdown, links or an agent instruction. */}
+      <p className="mt-1 select-text whitespace-pre-wrap wrap-anywhere text-sm leading-relaxed">
+        {notice.message}
+      </p>
+    </section>
   );
 }

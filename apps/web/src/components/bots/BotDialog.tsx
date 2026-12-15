@@ -1,3 +1,5 @@
+import { BotKnowledge, TopicSettings } from "./BotKnowledge";
+import { BotWatches } from "./BotWatches";
 import { useAtomValue } from "@effect/atom-react";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { useNavigate, useParams } from "@tanstack/react-router";
@@ -12,7 +14,7 @@ import {
   type BotPanelInput,
   type EnvironmentId,
 } from "@t3tools/contracts";
-import { useGT } from "gt-react";
+import { useGT, useLocale } from "gt-react";
 import {
   ArrowLeftIcon,
   BotIcon,
@@ -38,6 +40,7 @@ import { Button } from "../ui/button";
 import { Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { useClientSettings } from "~/hooks/useSettings";
 import { formatDateTimeTimestamp } from "~/timestampFormat";
@@ -161,6 +164,7 @@ export function BotPanel({
   model: ReturnType<typeof useBotModel>;
 }) {
   const gt = useGT();
+  const locale = useLocale();
   const timeFormat = useClientSettings((settings) => settings.timestampFormat);
   const [data, setData] = useState<BotPanelResult | null>(null);
   const [view, setView] = useState<View>(initial ?? { kind: "list" });
@@ -186,7 +190,7 @@ export function BotPanel({
       return false;
     }
     setError(null);
-    setData(result);
+    if (!result.topics) setData(result);
     if (input.action === "list" && "name" in view && !result.bots.some((b) => b.name === view.name))
       setView({ kind: "list" });
     return true;
@@ -388,13 +392,22 @@ export function BotPanel({
             if (
               changed &&
               !(await run({
-                action: bot ? "configure" : "create",
+                ...(bot
+                  ? { action: "configure" as const }
+                  : {
+                      action: "create" as const,
+                      ...(start
+                        ? {
+                            startChat: true,
+                            language: locale.startsWith("es") ? ("es" as const) : ("en" as const),
+                          }
+                        : {}),
+                    }),
                 profile: pendingModel ? { ...profile, pendingModel } : profile,
               }))
             )
               return;
             go({ kind: "detail", name: profile.name });
-            if (start) await startChat(profile.name);
           }}
           onDelete={async () => {
             if (!bot) return;
@@ -413,6 +426,39 @@ export function BotPanel({
           <p className="max-h-40 overflow-auto whitespace-pre-wrap wrap-anywhere text-muted-foreground">
             {bot.goal}
           </p>
+          {bot.startPending && (
+            <div role="alert" className="space-y-2 rounded-lg border p-3 text-sm">
+              <p>{gt`The bot was saved. Its first review is pending. Check access and select Codex or Claude before retrying.`}</p>
+              {bot.threadId && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || bot.paused}
+                  onClick={() =>
+                    void run({ action: "retryStart", name: bot.name, threadId: bot.threadId! })
+                  }
+                >{gt`Retry first review`}</Button>
+              )}
+            </div>
+          )}
+          {bot.threadId && bot.dedicated && data?.topicModels ? (
+            <TopicSettings
+              key={JSON.stringify([bot.threadId, bot.topicModel])}
+              threadId={bot.threadId}
+              bot={bot}
+              choices={data.topicModels}
+              busy={busy || bot.paused}
+              run={run}
+            />
+          ) : null}
+          {bot.threadId && bot.dedicated && data?.memoryEvaluation ? (
+            <BotKnowledge
+              key={"memory/" + bot.threadId}
+              name={bot.name}
+              threadId={bot.threadId}
+              manage={manage}
+            />
+          ) : null}
           {bot.memory ? (
             <details>
               <summary className="cursor-pointer font-medium">{gt`Memory`}</summary>
@@ -445,7 +491,28 @@ export function BotPanel({
               </Button>
             </div>
           )}
-          {bot.source ? (
+          {bot.threadId ? (
+            <BotWatches
+              key={bot.threadId}
+              name={bot.name}
+              threadId={bot.threadId}
+              environmentId={environmentId}
+              busy={busy}
+              run={run}
+              watches={(data?.watches ?? []).filter((w) => w.name === bot.name)}
+            />
+          ) : null}
+          {bot.dedicated && bot.threadId && bot.basicMemory ? (
+            <BotBasicMemorySwitch
+              name={bot.name}
+              threadId={bot.threadId}
+              state={bot.basicMemory}
+              facts={bot.basicMemoryFacts ?? 0}
+              busy={busy}
+              run={run}
+            />
+          ) : null}
+          {bot.source || bot.paused ? (
             <div className="flex items-center gap-3 border-t pt-3">
               <div className="min-w-0 flex-1">
                 <p className="truncate font-medium">{bot.source}</p>
@@ -500,6 +567,64 @@ export function BotPanel({
   );
 }
 
+// Only this human control changes basic memory. Turning it off pauses and keeps
+// the facts; erasing them is a separate, confirmed action.
+function BotBasicMemorySwitch({
+  name,
+  threadId,
+  state,
+  facts,
+  busy,
+  run,
+}: {
+  name: string;
+  threadId: ThreadId;
+  state: "on" | "paused" | "off";
+  facts: number;
+  busy: boolean;
+  run: (input: BotPanelInput) => Promise<boolean>;
+}) {
+  const gt = useGT();
+  const labelId = `bot-basic-memory-${name}`;
+  const status =
+    state === "on"
+      ? gt`On · Saved facts: ${{ count: facts }}`
+      : state === "paused"
+        ? gt`Paused · Saved facts kept: ${{ count: facts }}. The bot cannot read them.`
+        : gt({ context: "basic memory state" })`Off`;
+  async function erase() {
+    const prompt = gt`Erase all ${{ count: facts }} saved facts of ${{ name }}? This cannot be undone. Basic memory will be turned off.`;
+    if ((await requestConfirmDialog(prompt, { variant: "destructive" })) ?? window.confirm(prompt))
+      await run({ action: "basicMemory", name, threadId, state: "erase" });
+  }
+  return (
+    <section className="space-y-2 border-t pt-3">
+      <div className="flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <p id={labelId} className="font-medium">{gt`Basic memory`}</p>
+          <p className="text-xs text-muted-foreground" data-testid="bot-basic-memory-status">
+            {status}
+          </p>
+        </div>
+        <Switch
+          aria-labelledby={labelId}
+          checked={state === "on"}
+          disabled={busy}
+          onCheckedChange={(on) =>
+            void run({ action: "basicMemory", name, threadId, state: on ? "on" : "paused" })
+          }
+        />
+      </div>
+      <p className="text-xs text-muted-foreground">{gt`Learns stable preferences, corrections and decisions from your own messages, and recalls them when relevant. It never stores whole chats, quotes, documents or sensitive data, and a memory grants no permissions. It is not private storage.`}</p>
+      {facts > 0 ? (
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => void erase()}>
+          {gt`Erase memories…`}
+        </Button>
+      ) : null}
+    </section>
+  );
+}
+
 function BotMessage({
   bot,
   threadId,
@@ -527,6 +652,7 @@ function BotMessage({
         if (
           await run({
             action: "send",
+            ...(bot.topicPartition ? { topicPartition: bot.topicPartition } : {}),
             name: bot.name,
             threadId,
             message: text.trim(),
@@ -679,7 +805,7 @@ function BotEditor({
             {gt`Inbox only`}
           </label>
           {!inboxOnly && hasModel ? (
-            <p className="text-xs text-muted-foreground">{gt`The chat starts in Auto mode. Messages and events may incur charges.`}</p>
+            <p className="text-xs text-muted-foreground">{gt`The chat starts with a read-only review. Messages and events may incur charges.`}</p>
           ) : null}
         </div>
       ) : null}

@@ -446,6 +446,18 @@ const linksUnavailable = new OrchestratorMcpFailure({
   message: "This environment cannot reach linked environments.",
 });
 
+// Check before choosing local dispatch or peer forwarding. An outgoing link
+// must not be able to bypass a reservation held on this server.
+export class HandoffGuard extends Context.Service<
+  HandoffGuard,
+  {
+    readonly applies: (name: string, params: unknown) => boolean;
+    readonly check: (
+      scope: McpInvocationContext.McpInvocationScope,
+    ) => Effect.Effect<void, OrchestratorMcpFailure>;
+  }
+>()("t3/mcp/McpToolAccess/HandoffGuard") {}
+
 const THREAD_ONLY = new Set<unknown>([
   McpInvocationContext.hiddenFromOutsideClients,
   McpInvocationContext.hiddenWithoutBackgroundWait,
@@ -502,11 +514,19 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         return forwarded === undefined ? result : yield* forwarded(params, target, result);
       });
   }
+  const guard = Option.getOrUndefined(yield* Effect.serviceOption(HandoffGuard));
   // The MCP result of a declared failure is its message, so its code is noted here for analytics.
   for (const [name, handle] of Object.entries(handlers)) {
+    const invoke = handle as (
+      params: unknown,
+    ) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>;
     handlers[name] = (params: unknown) =>
-      (handle as (params: unknown) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>)(
-        params,
+      (guard?.applies(name, params)
+        ? McpInvocationContext.McpInvocationContext.pipe(
+            Effect.flatMap(guard.check),
+            Effect.andThen(() => invoke(params)),
+          )
+        : invoke(params)
       ).pipe(
         Effect.tapError(
           Effect.fnUntraced(function* (error) {

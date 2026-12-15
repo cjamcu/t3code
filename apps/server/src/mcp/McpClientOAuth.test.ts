@@ -199,6 +199,16 @@ it.effect("signs a server in, hands sessions its token and refreshes it before i
       transport: { type: "http", url: `${mock.url}/elsewhere`, headers: [] },
     };
     assert.isUndefined(yield* oauth.accessToken(moved));
+    const first = yield* oauth.eventGrant(server);
+    assert.isDefined(first);
+    assert.strictEqual(first.token, "second");
+    assert.strictEqual((yield* oauth.eventGrant(server))?.id, first.id);
+    yield* oauth.signOut(server);
+    assert.isUndefined(yield* oauth.eventGrant(server));
+    yield* signedIn(server);
+    const next = yield* oauth.eventGrant(server);
+    assert.isDefined(next);
+    assert.notEqual(first.id, next.id);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 

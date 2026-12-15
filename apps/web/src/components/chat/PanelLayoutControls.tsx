@@ -72,7 +72,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       className="relative shrink-0 [-webkit-app-region:no-drag]"
       pressed={threadPanelOpen}
       onPressedChange={threadPanelPresentation === "popover" ? undefined : onToggleThreadPanel}
-      aria-label={botChat ? gt`Bot routines and events` : gt`Toggle thread details panel`}
+      aria-label={botChat ? gt`Routines` : gt`Toggle thread details panel`}
       variant="ghost"
       size="sm"
     >
@@ -84,7 +84,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       render={<span className="flex shrink-0" data-thread-panel-toggle />}
       label={
         botChat
-          ? gt`Bot routines and events`
+          ? gt`Routines`
           : threadPanelShortcutLabel
             ? gt`Toggle thread details (${{ shortcut: threadPanelShortcutLabel }})`
             : gt`Toggle thread details`

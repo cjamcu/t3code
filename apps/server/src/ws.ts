@@ -163,6 +163,7 @@ import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts"
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as BotPanel from "./bots/BotPanel.ts";
+import { BotRuntime } from "./bots/BotRuntime.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
@@ -2057,6 +2058,7 @@ export const layerWsRpc = (
   Layer.effectContext(
     Effect.gen(function* () {
       const currentSessionId = currentSession.sessionId;
+      const botRuntime = yield* Effect.serviceOption(BotRuntime);
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const intakeContext = yield* Effect.context<
@@ -3265,12 +3267,22 @@ export const layerWsRpc = (
         [WS_METHODS.workflowsSaveDefinition]: (input) =>
           workflowDefinitions.save(input.name, input.source),
         [WS_METHODS.workflowsDeleteDefinition]: (input) => workflowDefinitions.remove(input.name),
-        [WS_METHODS.botsSubscribe]: () => BotPanel.subscribe(config.stateDir),
+        [WS_METHODS.botsSubscribe]: () =>
+          Option.isSome(botRuntime)
+            ? BotPanel.subscribe(config.stateDir).pipe(
+                Stream.provideService(BotRuntime, botRuntime.value),
+              )
+            : BotPanel.subscribe(config.stateDir),
         [WS_METHODS.botsManage]: (input) =>
           BotPanel.manage(config.stateDir, input).pipe(
+            (work) =>
+              Option.isSome(botRuntime)
+                ? Effect.provideService(work, BotRuntime, botRuntime.value)
+                : work,
             Effect.provideService(ManagedProjectFolders.ManagedProjectFolders, managedFolders),
             Effect.provideService(ThreadLaunchService.ThreadLaunchService, threadLaunch),
             Effect.provideService(SecureRandom.SecureRandom, random),
+            Effect.provideService(ServerEnvironment.ServerEnvironment, serverEnvironment),
             Effect.provideService(
               ThreadManagementService.ThreadManagementService,
               threadManagement,
@@ -4792,6 +4804,7 @@ export const WS_RPC_SERVER_OPTIONS = {
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
+    const botRuntime = yield* Effect.serviceOption(BotRuntime);
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
     const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
     const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
@@ -4896,6 +4909,11 @@ export const layer = Layer.unwrap(
                 : undefined,
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
+              Layer.provide(
+                Option.isSome(botRuntime)
+                  ? Layer.succeed(BotRuntime, botRuntime.value)
+                  : Layer.empty,
+              ),
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),

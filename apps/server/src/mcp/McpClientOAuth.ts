@@ -36,6 +36,7 @@ export class McpClientOAuthError extends Schema.TaggedError<McpClientOAuthError>
 
 const StoredToken = Schema.fromJsonString(
   Schema.Struct({
+    grantId: Schema.optional(Schema.String),
     accessToken: Schema.String,
     refreshToken: Schema.optional(Schema.String),
     /** Epoch milliseconds. */
@@ -263,6 +264,9 @@ export class McpClientOAuth extends Context.Service<
       server: ResolvedMcpServer,
       refused?: string,
     ) => Effect.Effect<string | undefined>;
+    readonly eventGrant: (
+      server: ResolvedMcpServer,
+    ) => Effect.Effect<{ token: string; id: string } | undefined>;
     readonly holdsToken: (server: ResolvedMcpServer) => Effect.Effect<boolean>;
     /** Forgets T3's sign-in to the server, and any sign-in still waiting for its address. */
     readonly signOut: (server: ResolvedMcpServer) => Effect.Effect<void, McpClientOAuthError>;
@@ -634,6 +638,7 @@ const make = Effect.gen(function* () {
       attempt.discovery.basicAuthOnly,
     );
     const grant: StoredToken = {
+      grantId: yield* randomText(16),
       ...granted,
       tokenEndpoint: attempt.discovery.tokenEndpoint,
       clientId: attempt.clientId,
@@ -853,7 +858,21 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return McpClientOAuth.of({ start, complete, status, accessToken, holdsToken, signOut });
+  // A refresh keeps the grant. A fresh sign-in (including one replacing a legacy grant)
+  // always changes its identity, even when the server URL and client ID stay the same.
+  const eventGrant = Effect.fn("McpClientOAuth.eventGrant")(function* (server: ResolvedMcpServer) {
+    const grant = yield* freshToken(server);
+    return grant ? { token: grant.accessToken, id: grant.grantId ?? "legacy" } : undefined;
+  });
+  return McpClientOAuth.of({
+    start,
+    complete,
+    status,
+    accessToken,
+    eventGrant,
+    holdsToken,
+    signOut,
+  });
 });
 
 export const layer = Layer.effect(McpClientOAuth, make);

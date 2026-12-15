@@ -1,3 +1,8 @@
+import * as BotBackground from "../bots/BotBackground.ts";
+import { AgentSessionScanError } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
@@ -267,6 +272,33 @@ const layerAgentSessionImporterProvided = AgentSessionImporter.layer.pipe(
   ),
 );
 
+// The native-history importer opens adapters directly, outside ProviderSessionManager.
+// Do not construct the real scanner or importer in a quarantined profile.
+const unavailable = "Provider history is disabled in restricted profiles.";
+const scanDenied = new AgentSessionScanError({ operation: "read-projects", cause: unavailable });
+export const restrictedHistory = Layer.merge(
+  Layer.succeed(AgentSessionScanner.AgentSessionScanner, {
+    scan: Effect.fail(scanDenied),
+    recentThreads: () => Stream.fail(scanDenied),
+  }),
+  Layer.succeed(AgentSessionImporter.AgentSessionImporter, {
+    importRecentAgentThreads: Effect.fn("restrictedHistory.importRecentAgentThreads")(() =>
+      Effect.fail(scanDenied),
+    ),
+    importNativeHistory: Effect.fn("restrictedHistory.importNativeHistory")(({ threadId }) =>
+      Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId, cause: unavailable })),
+    ),
+  }),
+);
+
+const layerSessionHistory = Layer.unwrap(
+  Effect.map(McpSessionRegistry.McpSessionRegistry, (registry) =>
+    registry.restrictedBots === true
+      ? restrictedHistory
+      : Layer.merge(layerAgentSessionScannerProvided, layerAgentSessionImporterProvided),
+  ),
+);
+
 const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImporter.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -319,6 +351,18 @@ const layerFeedbackStoreProvided = FeedbackStore.layer.pipe(
   Layer.provide(layerThreadManagementProvided),
 );
 const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
+  Layer.provide(
+    BotBackground.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerThreadLaunchProvided,
+          layerThreadManagementProvided,
+          layerEventSink,
+          IdAllocator.layer,
+        ),
+      ),
+    ),
+  ),
   Layer.provide(
     Layer.mergeAll(
       layerThreadLaunchProvided,
@@ -442,8 +486,7 @@ export const layerProduction = Layer.mergeAll(
   UsageLimitRecoveryWorker.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
   ),
-  layerAgentSessionScannerProvided,
-  layerAgentSessionImporterProvided,
+  layerSessionHistory,
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
   Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),

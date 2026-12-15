@@ -435,6 +435,36 @@ it.effect.each([
   ),
 );
 
+it.effect("checks a reserved assignment before both local and linked writes, allowing reads", () =>
+  Effect.gen(function* () {
+    for (const environmentId of [here, box]) {
+      expect(
+        yield* call("writes_threads", supervised, { environmentId, threadId: supervisedThreadId }),
+      ).toBe("invalid_request");
+    }
+    expect(yield* call("reads", supervised, { environmentId: box })).toBe(
+      "reads in environment-box",
+    );
+  }).pipe(
+    Effect.provide(
+      linkedProbeServer.pipe(
+        Layer.provide(
+          Layer.succeed(McpToolAccess.HandoffGuard, {
+            applies: (name) => name === "writes_threads",
+            check: () =>
+              Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: "Already assigned",
+                }),
+              ),
+          }),
+        ),
+      ),
+    ),
+  ),
+);
+
 // A full-access caller elsewhere, sending through a link approved for auto.
 it.effect(
   "a refused thread write names the link's access when it, not the caller, set the limit",

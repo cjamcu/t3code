@@ -651,6 +651,7 @@ function layerTest(input: {
   readonly pauseAttachWrite?: Parameters<typeof layerPausingAttachEventSink>[0];
   readonly beforeUnchangedWrite?: Ref.Ref<Effect.Effect<void>>;
   readonly beforeTurnItemsWrite?: Ref.Ref<ReadonlyArray<Effect.Effect<void>>>;
+  readonly restrictedBots?: true;
   readonly pauseResolve?: {
     readonly armed: Ref.Ref<boolean>;
     readonly paused: Deferred.Deferred<void>;
@@ -753,8 +754,14 @@ function layerTest(input: {
       ),
     ),
   );
-  const layerConfiguredMcpRegistry =
-    input.pauseResolve === undefined
+  const layerConfiguredMcpRegistry = input.restrictedBots
+    ? Layer.effect(
+        McpSessionRegistry.McpSessionRegistry,
+        Effect.map(McpSessionRegistry.McpSessionRegistry, (delegate) =>
+          McpSessionRegistry.McpSessionRegistry.of({ ...delegate, restrictedBots: true }),
+        ),
+      ).pipe(Layer.provide(layerTestMcpRegistry))
+    : input.pauseResolve === undefined
       ? layerTestMcpRegistry
       : layerPausingMcpRegistry(input.pauseResolve);
   const layerProjectMetadata = ProjectEnrichmentService.layer.pipe(
@@ -1242,6 +1249,42 @@ it.effect("ProviderSessionManagerV2 opens a duplicate session only once", () =>
       ),
     );
   }),
+);
+
+it.effect(
+  "withholds MCP credentials during bot startup and provisions them on the next normal open",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadId = ThreadId.make("bot-review");
+        const now = yield* DateTime.now;
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const normal = { threadId, providerSessionId, modelSelection, runtimePolicy };
+        const review = {
+          ...normal,
+          runtimePolicy: {
+            ...runtimePolicy,
+            botReview: true as const,
+            runtimeMode: "approval-required" as const,
+          },
+        };
+        yield* manager.open(review);
+        yield* manager.open(review);
+        assert.isUndefined(yield* mcpSessions.read(threadId));
+        yield* manager.open(normal);
+        assert.isDefined(yield* mcpSessions.read(threadId));
+      }).pipe(Effect.provide(layerTest({ state })));
+    }),
 );
 
 it.effect("ProviderSessionManagerV2 cleans up an open interrupted mid-handshake", () =>
@@ -2273,6 +2316,31 @@ it.effect(
         ),
       );
     }),
+);
+
+it.effect("refuses unrestricted adapters before a workspace probe, credential or attachment", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const threadId = ThreadId.make("isolated");
+      const providerSessionId = yield* (yield* IdAllocator.IdAllocatorV2).allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      const error = yield* manager
+        .open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd: "/missing-synthetic-workspace" },
+        })
+        .pipe(Effect.flip);
+      assert.equal(error._tag, "ProviderSessionOpenError");
+      assert.equal((yield* Ref.get(state)).openCount, 0);
+      assert.isTrue(Option.isNone(yield* manager.get(providerSessionId)));
+    }).pipe(Effect.provide(layerTest({ state, restrictedBots: true })));
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect.each(["missing", "file"] as const)(

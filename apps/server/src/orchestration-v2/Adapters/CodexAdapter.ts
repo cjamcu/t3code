@@ -1855,6 +1855,7 @@ const CODEX_T3_MCP_SERVERS: ReadonlySet<string> = new Set([
 const CODEX_DIRECT_ONLY_T3_TOOLS = [...McpProviderSession.CODEX_DIRECT_ONLY_T3_TOOLS];
 
 interface CodexMcpServerNames {
+  readonly unresolved?: boolean;
   /** The stdio servers, the ones Codex starts per thread. */
   readonly stdio: ReadonlyArray<string>;
   /** Every server, the ones a per-name override can reach. */
@@ -1871,6 +1872,7 @@ function codexMcpServerNames(mcpServers: unknown): CodexMcpServerNames {
     ([name, server]) => !name.includes(".") && server !== null && typeof server === "object",
   );
   return {
+    unresolved: entries.length !== Object.keys(mcpServers).length,
     stdio: entries
       .filter(([, server]) => typeof Reflect.get(server, "command") === "string")
       .map(([name]) => name),
@@ -1891,6 +1893,26 @@ function codexThreadRuntimeParams(input: {
   readonly model?: string;
   readonly config: Readonly<Record<string, Schema.Json>>;
 } {
+  if (input.runtimePolicy?.botReview) {
+    // Do not pass any T3 credential, user MCP, app, or delegation tool to the initial turn.
+    return {
+      ...(input.runtimePolicy.cwd === null ? {} : { cwd: input.runtimePolicy.cwd }),
+      ...(input.modelSelection ? { model: input.modelSelection.model } : {}),
+      config: {
+        ...CODEX_THREAD_CONFIG,
+        "features.apps": false,
+        "features.multi_agent": false,
+        "features.collab": false,
+        web_search: "disabled",
+        approval_policy: "never",
+        sandbox_mode: "read-only",
+        mcp_servers: {},
+        ...Object.fromEntries(
+          (input.mcpServerNames?.all ?? []).map((name) => [`mcp_servers.${name}.enabled`, false]),
+        ),
+      },
+    };
+  }
   const { mcpSession } = input;
   const t3Server =
     mcpSession === undefined
@@ -2631,7 +2653,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }),
             );
         // Read per thread: a workspace's project config can add its own servers.
-        const readMcpServerNames = (cwd: string | null | undefined) =>
+        const reviewConfigError = () =>
+          toProtocolError(
+            "Cannot verify that all MCP servers are disabled for the initial read-only review.",
+          );
+        const readMcpServerNames = (cwd: string | null | undefined, review = false) =>
           ensureInitialized.pipe(
             Effect.andThen(
               client.request("config/read", {
@@ -2642,8 +2668,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             Effect.map((response) => codexMcpServerNames(response.config.mcp_servers)),
             Effect.catch(() =>
               Effect.logDebug("Codex config read failed.").pipe(
-                Effect.as(NO_CODEX_MCP_SERVER_NAMES),
+                Effect.as({ ...NO_CODEX_MCP_SERVER_NAMES, unresolved: true }),
               ),
+            ),
+            Effect.tap((names) =>
+              review && names.unresolved ? Effect.fail(reviewConfigError()) : Effect.void,
             ),
             withAppServerDeadline("config/read"),
           );
@@ -2732,15 +2761,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         // fails every turn once one names a stdio MCP server the config no longer defines.
         const loadedConfig = new Map<
           string,
-          { servers: ReadonlySet<string>; backgroundCompaction: boolean }
+          { servers: ReadonlySet<string>; backgroundCompaction: boolean; review: boolean }
         >();
         const recordLoad = (
           id: string,
           names: CodexMcpServerNames,
           backgroundCompaction: boolean,
+          review = false,
         ) => {
           const previous = loadedConfig.get(id);
           loadedConfig.set(id, {
+            review: previous?.review ?? review,
             servers: new Set([...(previous?.servers ?? []), ...names.all]),
             // An in-place resume cannot change async compaction.
             backgroundCompaction: previous?.backgroundCompaction ?? backgroundCompaction,
@@ -8765,6 +8796,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   threadId,
                   mcpServerNames,
                   params.config["features.async_compaction"] === true,
+                  params.config["features.multi_agent"] === false,
                 ),
               ),
             ),
@@ -8837,7 +8869,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               appThreadByNativeThread.set(threadId, turnInput.threadId);
               yield* reportStartupPhase();
             }
-            const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+            const mcpSession = turnInput.runtimePolicy.botReview
+              ? undefined
+              : yield* mcpSessions.read(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
             const config = yield* client
               .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
@@ -8852,12 +8886,22 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const mcpServerNames =
               config === undefined ? undefined : codexMcpServerNames(config.mcp_servers);
             const pinned = loadedConfig.get(threadId);
+            if (
+              turnInput.runtimePolicy.botReview &&
+              (!pinned ||
+                !mcpServerNames ||
+                mcpServerNames.unresolved ||
+                (pinned.review && mcpServerNames.all.some((name) => !pinned.servers.has(name))))
+            ) {
+              return yield* reviewConfigError();
+            }
             const asyncCompaction = yield* backgroundCompactionEnabled;
             // Reloading without the server list would lose the user's disabled MCP overrides.
             if (
               pinned !== undefined &&
               mcpServerNames !== undefined &&
-              (pinned.backgroundCompaction !== asyncCompaction ||
+              (pinned.review !== !!turnInput.runtimePolicy.botReview ||
+                pinned.backgroundCompaction !== asyncCompaction ||
                 [...pinned.servers].some((name) => !mcpServerNames.all.includes(name)))
             ) {
               // Only a fresh load drops the removed server's override or changes async compaction.
@@ -8869,6 +8913,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ...codexThreadRuntimeParams({
                   backgroundCompaction: asyncCompaction,
                   threadId: turnInput.threadId,
+                  ...(turnInput.runtimePolicy.botReview
+                    ? { runtimePolicy: turnInput.runtimePolicy }
+                    : {}),
                   mcpSession,
                   mcpServerNames,
                   reasoningEffort: codexReasoningEffort(models, turnInput.modelSelection),
@@ -9501,7 +9548,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               Effect.andThen(
                 Effect.all([
                   mcpSessions.read(threadInput.threadId),
-                  readMcpServerNames(threadInput.runtimePolicy.cwd),
+                  readMcpServerNames(
+                    threadInput.runtimePolicy.cwd,
+                    threadInput.runtimePolicy.botReview,
+                  ),
                   adapterOptions.models ?? Effect.succeed([]),
                   backgroundCompactionEnabled,
                 ]),
@@ -9525,7 +9575,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   .pipe(
                     Effect.tap((response) =>
                       Effect.sync(() => {
-                        recordLoad(response.thread.id, mcpServerNames, backgroundCompaction);
+                        recordLoad(
+                          response.thread.id,
+                          mcpServerNames,
+                          backgroundCompaction,
+                          threadInput.runtimePolicy.botReview === true,
+                        );
                       }),
                     ),
                   ),
@@ -9562,7 +9617,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
-              const mcpServerNames = yield* readMcpServerNames(threadInput.runtimePolicy?.cwd);
+              const mcpServerNames = yield* readMcpServerNames(
+                threadInput.runtimePolicy?.cwd,
+                threadInput.runtimePolicy?.botReview,
+              );
               const asyncCompaction = yield* backgroundCompactionEnabled;
               const resume = resumeNativeThread(nativeThreadId, mcpServerNames, {
                 excludeTurns: true,

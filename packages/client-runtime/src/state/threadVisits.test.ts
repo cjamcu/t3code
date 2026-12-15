@@ -21,6 +21,7 @@ interface Shell {
   readonly opens?: { readonly openedAt: number } | null;
   readonly latestRun: { readonly completedAt: string | null } | null;
   readonly wokeAt?: string | null;
+  readonly latestBotResultAt?: string;
 }
 
 function at(seconds: number) {
@@ -90,6 +91,21 @@ function setup(threadName: string, initial: Omit<Shell, "environmentId" | "id"> 
     [Symbol.dispose]: () => vi.useRealTimers(),
   };
 }
+
+it("acknowledges a late bot result immediately without unthrottling later streaming ticks", () => {
+  using t = setup("thread-bot-result", {
+    updatedAt: at(10),
+    lastVisitedAt: at(0),
+    latestRun: { completedAt: null },
+  });
+  t.mount();
+  t.update({ updatedAt: at(11), lastVisitedAt: at(10) });
+  expect(t.visits).toHaveLength(1);
+  t.update({ updatedAt: at(12), latestBotResultAt: at(12) });
+  expect(t.visits.at(-1)).toEqual({ threadId: t.ref.threadId, visitedAt: at(12) });
+  t.update({ updatedAt: at(13) });
+  expect(t.visits).toHaveLength(2);
+});
 
 it("records the open once, then throttles streaming visits", () => {
   using t = setup("thread-throttle", {

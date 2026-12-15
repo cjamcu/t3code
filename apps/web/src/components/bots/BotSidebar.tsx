@@ -1,5 +1,13 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { toSortableTimestamp } from "@t3tools/client-runtime/state/thread-sort";
+import {
+  hasUnseenCompletion,
+  isUnseenSinceVisit,
+  type ThreadUnseenCompletionInput,
+} from "@t3tools/client-runtime/state/thread-status";
+import { useUiStateStore } from "~/uiStateStore";
+import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
+import { TopStatusIcon, resolveThreadStatusPresentation } from "../sidebar/SidebarThreadRow";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { BotAvatar } from "./BotAvatar";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
@@ -87,11 +95,12 @@ export function SidebarViewFilter({
   );
 }
 
-type BotRow = { environmentId: EnvironmentId; bot: BotDirectory[number] };
+type BotRow = { environmentId: EnvironmentId; bot: BotDirectory[number]; unread: boolean };
 type ChatActivity = Pick<
   EnvironmentThreadShell,
-  "environmentId" | "id" | "latestUserMessageAt" | "latestRun"
->;
+  "environmentId" | "id" | "latestUserMessageAt" | "latestBotResultAt"
+> &
+  ThreadUnseenCompletionInput;
 
 // Use message activity, never the viewed thread or metadata edits. Empty chats
 // retain their directory order until a message arrives.
@@ -99,6 +108,7 @@ export function sidebarBots(
   directories: readonly Directory[],
   query: string,
   chats: readonly ChatActivity[],
+  localVisits: Readonly<Record<string, string>> = {},
 ) {
   const needle = query.trim().toLocaleLowerCase();
   // Avoid allocating an index of the entire sidebar for a handful of bots.
@@ -116,15 +126,24 @@ export function sidebarBots(
             !needle || [b.name, b.groupName].some((v) => v?.toLocaleLowerCase().includes(needle)),
         )
         .map((bot) => {
-          const t = bot.threadId
-            ? threads.get(scopedThreadKey(scopeThreadRef(environmentId, bot.threadId)))
-            : undefined;
+          const key = bot.threadId && scopedThreadKey(scopeThreadRef(environmentId, bot.threadId));
+          const t = key ? threads.get(key) : undefined;
+          const lastVisitedAt = resolveThreadLastVisitedAt(
+            t?.lastVisitedAt,
+            key ? localVisits[key] : undefined,
+          );
+          const unread =
+            bot.topicUnread === true ||
+            (!!t &&
+              (hasUnseenCompletion({ latestRun: t.latestRun, source: t.source, lastVisitedAt }) ||
+                (!!t.latestBotResultAt && isUnseenSinceVisit(t.latestBotResultAt, lastVisitedAt))));
           const lastMessage = Math.max(
+            toSortableTimestamp(t?.latestBotResultAt) ?? 0,
             toSortableTimestamp(t?.latestUserMessageAt ?? undefined) ?? 0,
             toSortableTimestamp(t?.latestRun?.requestedAt ?? undefined) ?? 0,
             toSortableTimestamp(t?.latestRun?.completedAt ?? undefined) ?? 0,
           );
-          return { environmentId, bot, lastMessage };
+          return { environmentId, bot, lastMessage, unread };
         }),
     )
     .sort((a, b) => {
@@ -153,8 +172,24 @@ export function BotSidebar({
 }) {
   const gt = useGT();
   const manage = useAtomCommand(serverEnvironment.manageBots);
+  const localVisits = useUiStateStore((state) => state.threadLastVisitedAtById);
   if (!directories.length) return null;
-  const all = sidebarBots(directories, query, chats);
+  const all = sidebarBots(directories, query, chats, localVisits);
+  const done = resolveThreadStatusPresentation(gt, {
+    status: "ready",
+    goal: false,
+    woke: false,
+    unread: true,
+  });
+  const indicator = done && (
+    <SharedTooltipTrigger
+      label={done.label}
+      render={<span className={cn("inline-flex shrink-0 items-center", done.className)} />}
+    >
+      <TopStatusIcon icon={done.icon} className="size-3" />
+      <span className="sr-only">{done.label}</span>
+    </SharedTooltipTrigger>
+  );
   const selected = ({ environmentId, bot }: BotRow) =>
     active?.environmentId === environmentId && active.threadId === bot.threadId;
   const preview = onShowAll !== undefined;
@@ -195,13 +230,16 @@ export function BotSidebar({
         <button
           type="button"
           aria-label={bot.name}
+          aria-description={entry.unread ? done?.label : undefined}
           aria-current={selected(entry) ? "page" : undefined}
           className="flex min-w-0 flex-1 items-center gap-2 py-1.5 ps-2 text-start text-sm"
           onClick={() => (ref ? onOpen(ref) : detail())}
         >
           <BotAvatar name={bot.name} className="size-5 rounded-md" />
           <span className="flex min-w-0 flex-1 items-baseline gap-2">
-            <bdi className="max-w-full shrink-0 truncate">{bot.name}</bdi>
+            <bdi className={cn("max-w-full shrink-0 truncate", entry.unread && "font-medium")}>
+              {bot.name}
+            </bdi>
             {context ? (
               <SharedTooltipTrigger
                 label={context}
@@ -211,6 +249,7 @@ export function BotSidebar({
               </SharedTooltipTrigger>
             ) : null}
           </span>
+          {entry.unread ? indicator : null}
         </button>
         {bot.paused ? (
           <SharedTooltipTrigger
@@ -319,9 +358,14 @@ export function BotSidebar({
         const items = groups.get(key);
         if (!items || items[0] !== entry) return null;
         return (
-          <details key={"group:" + key} open className="ps-1">
+          <details key={"group:" + key} open className="group/bot-section ps-1">
             <summary className="cursor-pointer truncate px-1.5 py-1 text-xs font-medium text-sidebar-muted-foreground">
               {group}
+              {items.some((item) => item.unread) ? (
+                <span className="ms-1 inline-flex align-middle group-open/bot-section:hidden">
+                  {indicator}
+                </span>
+              ) : null}
             </summary>
             <div className="ms-2 border-s border-sidebar-border">{items.map(row)}</div>
           </details>

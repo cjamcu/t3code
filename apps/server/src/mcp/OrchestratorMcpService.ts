@@ -1,4 +1,5 @@
 import {
+  BOT_PROJECT_ID,
   CommandId,
   ProviderDriverKind,
   type RunId,
@@ -130,6 +131,8 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import type { RouteResult } from "../bots/BotRouting.ts";
+import { next as backgroundNext } from "../bots/BotBackground.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -262,13 +265,28 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadReadInput,
   ) => Effect.Effect<OrchestratorMcpThreadReadResult, OrchestratorMcpFailure>;
+  readonly refuseReroute: (
+    scope: McpInvocationScope,
+  ) => Effect.Effect<void, OrchestratorMcpFailure>;
+  readonly routeBot: (
+    scope: McpInvocationScope,
+    input: { scope?: string | undefined },
+  ) => Effect.Effect<RouteResult, OrchestratorMcpFailure>;
+  readonly answerBot: (
+    scope: McpInvocationScope,
+    input: { to: string; text: string },
+  ) => Effect.Effect<{ status: "posted"; next: string }, OrchestratorMcpFailure>;
   readonly sendToThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadSendInput,
   ) => Effect.Effect<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure>;
   readonly waitForThread: (
     scope: McpInvocationScope,
-    input: OrchestratorMcpThreadWaitInput,
+    input: OrchestratorMcpThreadWaitInput & {
+      maxChars?: number | undefined;
+      cancel?: boolean | undefined;
+      reply?: boolean;
+    },
   ) => Effect.Effect<OrchestratorMcpThreadWaitResult, OrchestratorMcpFailure>;
   readonly interruptThread: (
     scope: McpInvocationScope,
@@ -2693,7 +2711,34 @@ const make = Effect.gen(function* () {
     return task;
   });
 
+  // A routed turn has one owner. A changed provider session or a different
+  // handoff tool must not turn its receipt into a second assignment.
+  const refuseReroute = Effect.fn("OrchestratorMcpService.refuseReroute")(function* (
+    scope: McpInvocationScope,
+  ) {
+    if (!scope.thread || !scheduledTasks.background) return;
+    const parent = yield* loadCallerRecords(scope.thread.threadId, ["runs"]);
+    if (parent.thread.projectId !== BOT_PROJECT_ID) return;
+    const current = ThreadManagementService.latestActiveRun(parent);
+    if (
+      current &&
+      (current.userMessageId.startsWith("bot-route:") ||
+        (yield* scheduledTasks.background
+          .requiresRouting(parent.thread.id, current.id, current.userMessageId)
+          .pipe(
+            Effect.mapError(() =>
+              failure("invalid_request", "Cannot verify the active assignment."),
+            ),
+          )))
+    )
+      return yield* failure(
+        "invalid_request",
+        "This turn requires specialist routing or already has an assignment. Use t3_bot_route for an unassigned human request. Never relay an incoming assignment.",
+      );
+  });
+
   return OrchestratorMcpService.of({
+    refuseReroute,
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -3260,6 +3305,7 @@ const make = Effect.gen(function* () {
       };
     }),
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
+      yield* refuseReroute(callerScope);
       const title = firstLineTitle(input.title);
       const environmentId =
         input.target === undefined
@@ -3694,6 +3740,7 @@ const make = Effect.gen(function* () {
     }),
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
       function* (callerScope, input) {
+        yield* refuseReroute(callerScope);
         const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
         const parentRun = ThreadManagementService.latestActiveRun(parent);
         if (
@@ -4147,7 +4194,59 @@ const make = Effect.gen(function* () {
         ...(items.some((item) => item.textTruncated) ? { note: THREAD_READ_TRUNCATED_NOTE } : {}),
       } satisfies OrchestratorMcpThreadReadResult;
     }),
+    answerBot: Effect.fn("OrchestratorMcpService.answerBot")(function* (scope, input) {
+      const { parent } = yield* loadThreadCaller(scope, "t3_bot_answer");
+      yield* assertLiveCaller(scope, parent);
+      const anchor = ThreadManagementService.latestActiveRun(parent);
+      const denied = failure(
+        "invalid_request",
+        "Only a live local bot can answer in its own chat.",
+      );
+      if (
+        !anchor ||
+        parent.thread.projectId !== BOT_PROJECT_ID ||
+        scope.client ||
+        !scope.thread ||
+        scope.thread.botPrincipal ||
+        scope.thread.subagent ||
+        !scheduledTasks.background
+      )
+        return yield* denied;
+      return yield* scheduledTasks.background
+        .answer(parent.thread.id, anchor.id, input)
+        .pipe(
+          Effect.mapError((error) =>
+            error._tag === "BotUnknownHandleError"
+              ? failure("invalid_request", error.message)
+              : denied,
+          ),
+        );
+    }),
+    routeBot: Effect.fn("OrchestratorMcpService.routeBot")(function* (scope, input) {
+      const { parent } = yield* loadThreadCaller(scope, "t3_bot_route");
+      yield* assertLiveCaller(scope, parent);
+      const anchor = ThreadManagementService.latestActiveRun(parent);
+      const denied = failure(
+        "invalid_request",
+        "Only a live, independent local bot can route its user's request.",
+      );
+      if (
+        !anchor ||
+        parent.thread.projectId !== BOT_PROJECT_ID ||
+        scope.client ||
+        !scope.thread ||
+        scope.thread.botPrincipal ||
+        scope.thread.subagent ||
+        anchor.userMessageId.startsWith("bot-route:") ||
+        !scheduledTasks.background
+      )
+        return yield* denied;
+      return yield* scheduledTasks.background
+        .route(parent.thread.id, anchor.id, input.scope)
+        .pipe(Effect.mapError(() => denied));
+    }),
     sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(function* (scope, input) {
+      yield* refuseReroute(scope);
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread, scope.client);
@@ -4208,7 +4307,19 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadSendResult;
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
-      const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
+      const { parent, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
+      const background =
+        parent &&
+        (parent.thread.projectId === BOT_PROJECT_ID ||
+          (input.reply && target.thread.projectId === BOT_PROJECT_ID)) &&
+        parent.thread.id !== input.threadId &&
+        !scope.client &&
+        !scope.thread?.botPrincipal
+          ? scheduledTasks.background
+          : undefined;
+      if (!background && input.cancel)
+        return yield* failure("invalid_request", "No local bot wait to cancel.");
+      if (background && parent) yield* assertLiveCaller(scope, parent);
       // Older linked peers send 50 s wait slices and treat invalid_request as terminal.
       const timeoutMs =
         scope.client?.linked === true
@@ -4219,11 +4330,20 @@ const make = Effect.gen(function* () {
           projectId: target.thread.projectId,
           threadId: input.threadId,
           ...(input.runId === undefined ? {} : { runId: input.runId }),
-          timeoutMs,
+          timeoutMs: background ? 0 : timeoutMs,
           ...(input.untilDelegatedWorkSettled === true ? { untilDelegatedWorkSettled: true } : {}),
           ...(input.untilOutput === true ? { untilOutput: true } : {}),
         })
         .pipe(Effect.mapError(threadManagementFailure));
+      if (
+        parent &&
+        result.run?.userMessageId?.startsWith("bot-route:") === true &&
+        parent.thread.id !== target.thread.id
+      )
+        return yield* failure(
+          "invalid_request",
+          "The specialist reports its own status automatically. Never wait or resend.",
+        );
       const status = result.run === null ? "idle" : runOutcome(result.run);
       // A task's first run carries no task id; the child's untagged runs continue that task
       // until it has a result.
@@ -4255,12 +4375,24 @@ const make = Effect.gen(function* () {
         !childRequests.some(
           (request) => request.status === "pending" && request.responseCapability.type === "live",
         );
+      let next = wakesCaller ? ORCHESTRATOR_MCP_RUNNING_TASK_NEXT : undefined;
+      if (background && parent && result.run && !ownedTask && (result.timedOut || input.cancel)) {
+        const anchor = ThreadManagementService.latestActiveRun(parent);
+        if (!anchor)
+          return yield* failure("parent_not_active", "Start the wait from a live bot turn.");
+        yield* background
+          .watch(parent.thread.id, anchor.id, { ...input, runId: result.run.id })
+          .pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
+        next = input.cancel
+          ? "Background notification cancelled. Leave the source run alone."
+          : backgroundNext;
+      }
       return {
         threadId: input.threadId,
         runId: result.run?.id ?? null,
         status,
         timedOut: result.timedOut,
-        ...(wakesCaller ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : {}),
+        ...(next ? { next } : {}),
         ...(result.resultRun === undefined
           ? {}
           : {

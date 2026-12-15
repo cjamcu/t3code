@@ -1,4 +1,3 @@
-import { BotChatDetails } from "../bots/BotChat";
 import type {
   BotDirectory,
   EditorId,
@@ -114,7 +113,13 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       handle={handle}
       contentKey="bot"
     >
-      {() => <BotChatDetails bot={bot} threadId={threadId} environmentId={environmentId} />}
+      {() => (
+        <ThreadAutomationsPanel
+          botName={bot.name}
+          threadId={threadId}
+          environmentId={environmentId}
+        />
+      )}
     </ThreadDetailsCard>
   );
 }

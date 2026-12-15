@@ -5,6 +5,7 @@ import {
   ThreadId,
   WS_METHODS,
   type BotPanelInput,
+  MessageId,
   type OrchestrationV2ThreadLaunchInput,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
@@ -17,6 +18,7 @@ import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { serverEnvironment } from "~/state/server";
+import { closeBots } from "./bots/botDialogStore";
 import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
@@ -1020,7 +1022,8 @@ it("a delegated thread names its source by the environment's current name in bot
     .toHaveTextContent("From Render scenarios");
 });
 
-it("opens only this bot's routines and event rule in place of the project controls", async () => {
+it("shows only this bot's routines with a switch for each", async () => {
+  using _dialog = { [Symbol.dispose]: closeBots };
   // Drafts from other app mounts would also count as threads in the sidebar.
   const previousDrafts = useComposerDraftStore.getState();
   using _drafts = {
@@ -1111,18 +1114,19 @@ it("opens only this bot's routines and event rule in place of the project contro
   await using _app = await render(<AppRoot router={router} />, { router: false });
   await expect.element(page.getByTestId("composer-editor")).toBeVisible();
 
-  const calendar = page.getByRole("button", { name: "Bot routines and events" });
+  const calendar = page.getByRole("button", { name: "Routines" });
   await expect.element(calendar).toBeVisible();
   if (!document.querySelector("[data-thread-details-card]")) await userEvent.click(calendar);
   await expect.element(page.getByText("Queue review")).toBeVisible();
-  await expect
-    .element(page.getByRole("button", { name: /Event source.*Events paused/ }))
-    .toBeVisible();
+  await expect.element(page.getByRole("switch", { name: "Pause Queue review" })).toBeChecked();
+  const card = document.querySelector("[data-thread-details-card]")!;
+  expect(card.querySelectorAll('[role="switch"]')).toHaveLength(1);
+  expect(card.querySelector('button:not([role="switch"])')).toBeNull();
+  expect(card.textContent).not.toMatch(/Event source|Open cases|pqr\.created/);
   await expect.element(page.getByText("Other conversation")).not.toBeInTheDocument();
   await expect.element(page.getByText("Detached")).not.toBeInTheDocument();
   await expect.element(page.getByText("Initialize Git")).not.toBeInTheDocument();
   await expect.element(page.getByText("Message Soporte")).toBeVisible();
-  await expect.element(page.getByText("pqr.created")).toBeVisible();
   expect(
     document.querySelector(
       "[data-chat-provider-model-picker], [data-composer-permissions-trigger]",
@@ -1180,4 +1184,202 @@ it("opens only this bot's routines and event rule in place of the project contro
     .element(page.getByRole("button", { name: "Save changes", exact: true }))
     .toBeVisible();
   expect(document.querySelector("[data-chat-provider-model-picker]")?.textContent).toContain("5.4");
+});
+
+it.each(["web", "desktop"])(
+  "shows topic receipts in one bot conversation and replies to the selected answer on %s",
+  async (surface) => {
+    const listen = () => () => undefined;
+    using _bridge =
+      surface === "desktop"
+        ? stubGlobal("desktopBridge", {
+            getClientPlatform: () => "darwin",
+            getAppBranding: () => null,
+            getPreferredSystemLanguages: () => ["en"],
+            getSystemLocale: () => "en-US",
+            getWindowFullscreenState: () => false,
+            onWindowFullscreenStateChange: listen,
+            onMenuAction: listen,
+            onNotificationBadgeClear: listen,
+            onQuitShortcut: listen,
+            onTrackpadScrollBegin: listen,
+            onTrackpadScrollEnd: listen,
+            onSystemResume: listen,
+            onUpdateState: listen,
+            setNotificationBadge: async () => undefined,
+            getLocalEnvironmentEnabled: () => true,
+            getLocalEnvironmentBootstraps: () => [],
+            getWindowZoomFactor: () => 1,
+          })
+        : null;
+    const thread = threadWithHistory("topics", 0);
+    using _environment = installFakeEnvironment([thread]);
+    const bot = {
+      name: "Support",
+      threadId: thread.id,
+      dedicated: true,
+      paused: false,
+      groupName: null,
+      openCases: 0,
+      topicVersion: "fixture",
+    };
+    using _bots = answerRpc(WS_METHODS.botsSubscribe, () =>
+      Stream.make([bot]).pipe(Stream.concat(Stream.never)),
+    );
+    const calls: BotPanelInput[] = [];
+    const id = MessageId.make("fixture-request");
+    const pkg = MessageId.make("parcel");
+    const answerId = MessageId.make("bot-answer:parcel");
+    using _profiles = answerRpc(WS_METHODS.botsManage, (input: BotPanelInput) => {
+      if (input.action === "topic" && input.order.kind !== "status") calls.push(input);
+      return Effect.succeed({
+        bots: [],
+        cases: [],
+        topics: [
+          {
+            message: "Estado del paquete",
+            topicId: pkg,
+            messageId: pkg,
+            relation: "new",
+            replyTo: null,
+            status: "done",
+            progress: null,
+            attempt: 1,
+            answerId,
+            answer: "El paquete salió ayer",
+            answerQuote: { author: "user", text: "Estado del paquete", messageId: pkg },
+          },
+          {
+            message: "Review backlog",
+            topicId: id,
+            messageId: id,
+            replyTo: null,
+            relation: "new",
+            status: "running",
+            attempt: 1,
+            progress: "Filtering",
+            answer: null,
+          },
+        ],
+      });
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    appAtomRegistry.refresh(
+      serverEnvironment.botsLive({ environmentId: ENVIRONMENT_ID, input: {} }),
+    );
+    await page.viewport(1250, 800);
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    await using _app = await render(<AppRoot router={router} />, { router: false });
+    await expect.element(page.getByText("Working · Filtering")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: /Estado del paquete/ }));
+    expect(document.activeElement?.getAttribute("data-topic-message")).toBe(pkg);
+    await userEvent.click(page.getByRole("button", { name: "Reply", exact: true }).nth(1));
+    await expect.element(page.getByText("Reply · Support")).toBeVisible();
+    await userEvent.fill(
+      page.getByRole("textbox", { name: "Message", exact: true }),
+      "¿y cuándo llega?",
+    );
+    await userEvent.click(page.getByRole("button", { name: "Send", exact: true }));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      action: "topic",
+      name: bot.name,
+      threadId: thread.id,
+      order: {
+        kind: "submit",
+        message: "¿y cuándo llega?",
+        replyTo: answerId,
+        relation: "followup",
+      },
+    });
+  },
+);
+
+it("replies natively by message ID in a bot chat and jumps between replies and originals", async () => {
+  const history = threadWithHistory("replies", 2);
+  const [first, , second] = history.items;
+  const answerId = MessageId.make("bot-answer:tokyo");
+  const thread = {
+    ...history,
+    items: [
+      ...history.items.map((item) =>
+        item === second ? { ...item, replyTo: MessageId.make(first!.id) } : item,
+      ),
+      {
+        ...second!,
+        id: "replies-notice",
+        ordinal: 10,
+        type: "system_notice" as const,
+        botResult: true as const,
+        title: "Respuesta",
+        message: "Son las 9 en Tokio.",
+        messageId: answerId,
+        replyTo: MessageId.make(second!.id),
+      },
+    ],
+  } as typeof history;
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  const bot = {
+    name: "Asistente",
+    threadId: thread.id,
+    dedicated: true,
+    paused: false,
+    groupName: null,
+    openCases: 0,
+  };
+  using _bots = answerRpc(WS_METHODS.botsSubscribe, () =>
+    Stream.make([bot]).pipe(Stream.concat(Stream.never)),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  appAtomRegistry.refresh(serverEnvironment.botsLive({ environmentId: ENVIRONMENT_ID, input: {} }));
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText("Son las 9 en Tokio.")).toBeVisible();
+
+  const card = (id: string) => document.querySelector<HTMLElement>(`[data-bot-reply-card="${id}"]`);
+  const highlighted = (id: string) =>
+    document.querySelector(`[data-bot-reply-target="${id}"]`)?.className.includes("ring-2");
+  await vi.waitFor(() => expect(card(first!.id)?.textContent).toContain("replies: question 0"));
+  await userEvent.click(card(first!.id)!);
+  await vi.waitFor(() => expect(highlighted(first!.id)).toBe(true));
+  // The bot's answer points back at the user message it answers.
+  expect(card(second!.id)?.textContent).toContain("replies: question 1");
+  await userEvent.click(card(second!.id)!);
+  await vi.waitFor(() => expect(highlighted(second!.id)).toBe(true));
+
+  const replyButtons = page.getByRole("button", { name: "Reply to this message", exact: true });
+  await userEvent.click(replyButtons.last());
+  await expect.element(page.getByText("Replying to the bot")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Cancel reply", exact: true }));
+  await expect.element(page.getByText("Replying to the bot")).not.toBeInTheDocument();
+
+  await userEvent.click(replyButtons.first());
+  await expect.element(page.getByText("Replying to your message")).toBeVisible();
+  await userEvent.fill(
+    page.getByRole("textbox", { name: `Message ${thread.title}`, exact: true }),
+    "¿Y mañana?",
+  );
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        text: "¿Y mañana?",
+        replyTo: MessageId.make(first!.id),
+      }),
+    ),
+  );
+  await expect.element(page.getByText("Replying to your message")).not.toBeInTheDocument();
 });

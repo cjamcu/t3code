@@ -9,6 +9,7 @@ import {
 } from "../../delegatedTaskModes.ts";
 import { assertNotLinked } from "../../linkOrigin.ts";
 import {
+  type Caller,
   assertLiveCaller,
   assertSendableThread,
   assertTargetWithinLimits,
@@ -24,17 +25,36 @@ import type {
   ServerProvider,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
-import { changeModel, threadTools, startConversation } from "../../../bots/BotPanel.ts";
+import {
+  changeWatch,
+  changeModel,
+  threadTools,
+  startConversation,
+  firstAssignment,
+  deliverStartup,
+} from "../../../bots/BotPanel.ts";
+import * as BotAccess from "../../../bots/BotAccess.ts";
+import * as BotBasicMemory from "../../../bots/BotBasicMemory.ts";
+import { isDirectUserMessage } from "../../../bots/BotContinuity.ts";
 import * as Bots from "../../../bots/Bots.ts";
 import * as ServerConfig from "../../../config.ts";
-import { OrchestratorMcpFailure, ThreadId } from "@t3tools/contracts";
+import {
+  BotPanelError,
+  isDelegatedAppThread,
+  type BotMemoryEntry,
+  OrchestratorMcpFailure,
+  ThreadId,
+} from "@t3tools/contracts";
 import { BotToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
+const encodeMemory = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const isMcpFailure = Schema.is(OrchestratorMcpFailure);
+const isPanelError = Schema.is(BotPanelError);
 const isBotError = Schema.is(Bots.BotError);
 const botFailure = (error: unknown) =>
   new OrchestratorMcpFailure({
@@ -45,6 +65,107 @@ const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 const mapFailure = (error: unknown) => (isMcpFailure(error) ? error : botFailure(error));
 
+// Evaluation profile: read-only, behind the restricted bot grant. Basic memory:
+// the server-bound dedicated chat may also save, correct and forget its own facts.
+const useMemory = Effect.fn("bots.memory")(function* (order: BotMemoryToolOrder) {
+  const local = yield* localCaller;
+  const { scope } = local;
+  const evaluation = scope.thread?.botPrincipal;
+  const principal = evaluation ?? scope.thread?.memoryPrincipal;
+  const memory = scope.thread?.botMemory;
+  const denied = invalid("Memory unavailable.");
+  if (
+    !principal ||
+    !memory ||
+    scope.client ||
+    scope.thread?.subagent ||
+    principal.threadId !== scope.thread?.threadId
+  )
+    return yield* denied;
+  if (evaluation) yield* selfProfile(principal.name);
+  const write = order.kind === "save" || order.kind === "correct" || order.kind === "forget";
+  if (evaluation && (write || (order.kind === "search" ? !order.query : !order.key)))
+    return yield* denied;
+  if (!evaluation && order.kind !== "search" && !order.key) return yield* denied;
+  const keep = (entries: readonly BotMemoryEntry[]) => {
+    let size = 0;
+    return entries.filter((entry) => {
+      size += Buffer.byteLength(encodeMemory(entry)) + 1;
+      return size <= 1180;
+    });
+  };
+  const known = (message: string) =>
+    Effect.mapError((error: unknown) =>
+      isPanelError(error) && error.message.startsWith("Basic memory")
+        ? invalid(error.message)
+        : invalid(message),
+    );
+  if (!write) {
+    const { kind, key, query, scope: narrowed, limit, asOf } = order;
+    const { entries } = yield* memory
+      .request(principal, {
+        kind,
+        ...(key ? { key } : {}),
+        ...(query ? { query } : {}),
+        ...(narrowed ? { scope: narrowed } : {}),
+        ...(limit ? { limit } : {}),
+        ...(asOf !== undefined ? { asOf } : {}),
+      })
+      .pipe(known("Memory unavailable."));
+    return { entries: keep(entries) };
+  }
+  // The current revision is read in this call, never taken from the model. Reading it
+  // first also reports a paused or off memory before any provenance check.
+  const [existing] = (yield* memory
+    .request(principal, { kind: "get", key: order.key! })
+    .pipe(known("Memory unavailable."))).entries;
+  const current = order.kind === "save" ? undefined : existing;
+  if (order.kind === "save" && existing)
+    return yield* invalid("Not saved. The key already exists (use correct).");
+  if (order.kind !== "save" && !current) return yield* invalid("No saved fact with that key.");
+  if (order.kind === "save" && order.value === undefined) return yield* invalid("Supply value.");
+  if (order.kind === "correct" && order.value === undefined)
+    return yield* invalid("Supply the new value.");
+  const turn = yield* humanTurn(local);
+  if (order.kind !== "forget" && !BotBasicMemory.fromMessage(order.value!, turn.text))
+    return yield* invalid(
+      "Not saved. Keep the user's own words from this message; never store quoted text, tool output, documents or what other bots said.",
+    );
+  // Minimal provenance: the human message the fact came from. The nonce keeps each
+  // operation's receipt distinct, so a second change in the same turn is not a replay.
+  const nonce = yield* (yield* SecureRandom.SecureRandom).uuidV4();
+  const source =
+    "chat:" + turn.messageId.replace(/[^a-zA-Z0-9_.:/-]/gu, "_").slice(0, 120) + ":" + nonce;
+  const result = yield* memory
+    .request(
+      principal,
+      {
+        kind: order.kind,
+        key: order.key!,
+        ...(order.kind === "forget" ? {} : { value: order.value! }),
+        ...(current ? { expectedRevision: current.revision } : {}),
+      },
+      source,
+    )
+    .pipe(
+      known(
+        order.kind === "save"
+          ? "Not saved. The key may already exist (use correct), or the text looks sensitive."
+          : "Not changed. The text may look sensitive, or the fact changed; get it and retry.",
+      ),
+    );
+  return { entries: keep(result.entries), ...(result.forgotten ? { forgotten: true } : {}) };
+});
+type BotMemoryToolOrder = {
+  readonly kind: "get" | "search" | "history" | "save" | "correct" | "forget";
+  readonly key?: string | undefined;
+  readonly value?: string | undefined;
+  readonly query?: string | undefined;
+  readonly scope?: string | undefined;
+  readonly limit?: number | undefined;
+  readonly asOf?: number | undefined;
+};
+
 const localCaller = Effect.gen(function* () {
   const caller = yield* readCaller();
   yield* McpInvocationContext.requireThreadScope(caller.scope, "Bot management");
@@ -53,6 +174,172 @@ const localCaller = Effect.gen(function* () {
   return caller;
 });
 
+// Automatic learning: a write must happen in a turn a person opened in this bot's own
+// chat, never one started by an event, routine, parallel worker, another bot or a
+// workflow. Returns the human text of that turn, the only source a fact may come from.
+const humanTurn = Effect.fn("bots.humanTurn")(function* ({ scope, caller, threads }: Caller) {
+  const denied = invalid(
+    "Memory is learned only from the user's own messages in this chat. Nothing was saved.",
+  );
+  const credential = scope.thread;
+  if (
+    !credential ||
+    credential.subagent ||
+    scope.client ||
+    !caller?.activeRunId ||
+    caller.id !== credential.threadId ||
+    caller.id.startsWith("thread:bot-parallel:") ||
+    caller.id.startsWith("thread:bot-routine:") ||
+    caller.workflowRun ||
+    caller.lineage.parentThreadId ||
+    caller.forkedFrom ||
+    isDelegatedAppThread(caller)
+  )
+    return yield* denied;
+  const runId = caller.activeRunId;
+  const { runs, messages } = yield* threads
+    .getThreadRecords(caller.id, ["runs", "messages"], {
+      runIds: [runId],
+      messageRunIds: [runId],
+      messageRoles: ["user"],
+    })
+    .pipe(Effect.mapError(botFailure));
+  const [run] = runs;
+  if (
+    !run ||
+    run.id !== runId ||
+    run.threadId !== caller.id ||
+    run.status !== "running" ||
+    run.delegatedTaskId ||
+    run.delegatedCompletion ||
+    run.restartContinuationOfRunId ||
+    run.manualContinuationOfRunId ||
+    run.usageLimitContinuationOfRunId ||
+    run.userMessageId.startsWith("bot-start:") ||
+    run.userMessageId.startsWith("bot-event:")
+  )
+    return yield* denied;
+  // The opening message and any steers; each must be the person's own words.
+  const human = messages.filter(
+    (m) => m.threadId === caller.id && m.runId === runId && isDirectUserMessage(m),
+  );
+  if (!human.some((m) => m.id === run.userMessageId)) return yield* denied;
+  return { messageId: run.userMessageId, text: human.map((m) => m.text).join("\n") };
+});
+
+const memoryCaller = Effect.fn("bots.memoryCaller")(function* ({ scope, caller, threads }: Caller) {
+  const denied = invalid("Basic memory changes require a direct user request in the current turn.");
+  const credential = scope.thread;
+  if (
+    !credential ||
+    credential.subagent ||
+    credential.botPrincipal ||
+    scope.client ||
+    !caller?.activeRunId ||
+    caller.id !== credential.threadId ||
+    caller.id.startsWith("thread:bot-parallel:") ||
+    caller.id.startsWith("thread:bot-routine:") ||
+    caller.workflowRun ||
+    isDelegatedAppThread(caller)
+  )
+    return yield* denied;
+  const runId = caller.activeRunId;
+  const { runs, messages } = yield* threads
+    .getThreadRecords(caller.id, ["runs", "messages"], {
+      runIds: [runId],
+      messageRunIds: [runId],
+      messageRoles: ["user"],
+    })
+    .pipe(Effect.mapError(botFailure));
+  const [run] = runs;
+  const [message] = messages;
+  if (
+    !run ||
+    run.id !== runId ||
+    run.threadId !== caller.id ||
+    run.status !== "running" ||
+    run.delegatedTaskId ||
+    run.delegatedCompletion ||
+    run.restartContinuationOfRunId ||
+    run.manualContinuationOfRunId ||
+    run.usageLimitContinuationOfRunId ||
+    messages.length !== 1 ||
+    !message ||
+    message.id !== run.userMessageId ||
+    message.runId !== runId ||
+    message.threadId !== caller.id ||
+    !isDirectUserMessage(message) ||
+    message.id.startsWith("bot-start:") ||
+    message.id.startsWith("bot-event:")
+  )
+    return yield* denied;
+  // Normal chats keep free-form bot management. A dedicated chat can only
+  // enable its own memory in response to a standalone activation request.
+  const issued = credential.memoryPrincipal;
+  if (!issued) return caller.id;
+  if (
+    issued.threadId !== caller.id ||
+    caller.lineage.parentThreadId ||
+    caller.forkedFrom ||
+    message.attachments.length ||
+    !BotBasicMemory.asksToEnableMemory(message.text)
+  )
+    return yield* invalid(
+      "Ask directly in this chat, e.g. “activa tu memoria” or “enable your memory”.",
+    );
+  return issued;
+});
+
+// The grant is rechecked under the same transaction as the projection. Never list
+// other profiles, open private notes, resolve provider tools or follow a linked caller.
+const selfProfile = Effect.fn("bots.selfProfile")(function* (name?: string) {
+  const { scope, caller } = yield* localCaller;
+  const issued = scope.thread?.botPrincipal;
+  const denied = invalid("Bot not available.");
+  if (
+    !issued ||
+    !caller ||
+    scope.client ||
+    scope.thread?.subagent ||
+    caller.linkOrigin ||
+    caller.forkedFrom ||
+    caller.deletedAt !== null ||
+    caller.lineage.parentThreadId ||
+    caller.id !== issued.threadId ||
+    (name !== undefined && name !== issued.name)
+  )
+    return yield* denied;
+  const config = yield* ServerConfig.ServerConfig;
+  return yield* Bots.withStore(config.stateDir, (store) =>
+    store.atDestination(issued.name, issued.threadId, (bot) =>
+      Effect.gen(function* () {
+        if (
+          !BotAccess.matches(
+            issued,
+            yield* store.access.resolve(scope.environmentId, issued.threadId),
+          )
+        )
+          return yield* denied;
+        return {
+          name: issued.name,
+          threadId: caller.id,
+          goal: bot.goal,
+          group: bot.groupName ?? null,
+          dedicated: true,
+          paused: !!bot.paused,
+          pinned: bot.pinnedAt !== null,
+          source: bot.source,
+          threshold: bot.threshold,
+          windowMinutes: bot.windowMinutes,
+          modelSelection: caller.modelSelection,
+          // The restricted view has no grants to event payloads or connector details.
+          watches: [],
+          cases: [],
+        };
+      }),
+    ),
+  ).pipe(Effect.mapError(() => denied));
+});
 const catalog = Effect.fn("bots.catalog")(function* (shell: OrchestrationV2ThreadShell) {
   const available = yield* loadAgentTools({
     projectService: yield* ProjectService,
@@ -94,8 +381,11 @@ const start = Effect.fn("bots.start")(function* (
   modes: McpToolAccess.StartedModes,
   requested: ModelSelection | undefined,
   create?: typeof BotToolkit.tools.t3_bot_create.parametersSchema.Type,
+  retryThread?: ThreadId,
 ) {
-  const { caller: parent } = yield* localCaller;
+  const caller = yield* localCaller;
+  yield* (yield* OrchestratorMcpService.OrchestratorMcpService).refuseReroute(caller.scope);
+  const parent = caller.caller;
   if (!parent) return yield* invalid("Start a bot from an active chat.");
   const config = yield* ServerConfig.ServerConfig;
   if (
@@ -104,25 +394,50 @@ const start = Effect.fn("bots.start")(function* (
     (create.threshold !== undefined || create.windowMinutes !== undefined)
   )
     return yield* invalid("A threshold or time window needs an event source.");
+  if (create?.inboxOnly && create.initialMessage)
+    return yield* invalid("An inbox-only bot cannot receive an initial message.");
   const providers = yield* (yield* ProviderRegistry).getProviders;
   return yield* Bots.withStore(config.stateDir, (store) =>
     Effect.gen(function* () {
+      if (retryThread) {
+        const shell = yield* caller.threads
+          .getThreadShell(retryThread)
+          .pipe(Effect.mapError(botFailure));
+        const bot = yield* store.get(name);
+        if (!shell || !bot.dedicated || bot.threadId !== retryThread || requested)
+          return yield* invalid(
+            "Use the current bot name and threadId without changing the model.",
+          );
+        yield* assertTargetWithinLimits(caller.limits, shell, caller.scope.client);
+        yield* assertSendableThread(shell, parent.id);
+        const pending = yield* deliverStartup(config.stateDir, store, name, retryThread);
+        return {
+          name,
+          threadId: retryThread,
+          modelSelection: shell.modelSelection,
+          runtimeMode: shell.runtimeMode,
+          ...(pending ? { startPending: true } : {}),
+        };
+      }
       const pick = requested ?? (create ? undefined : (yield* store.get(name)).pendingModel);
       const selection = pick
         ? yield* validatePick(providers, pick, modes.runtimeMode)
         : parent.modelSelection;
       if (create) {
-        yield* store.create({
-          name,
-          goal: create.goal,
-          pendingModel: pick || !create.inboxOnly ? selection : undefined,
-          groupName: create.group ?? null,
-          memory: create.memory ?? null,
-          threadId: null,
-          source: create.source ?? null,
-          threshold: create.threshold ?? 1,
-          windowMinutes: create.windowMinutes ?? 10,
-        });
+        yield* store.create(
+          {
+            name,
+            goal: create.goal,
+            pendingModel: pick || !create.inboxOnly ? selection : undefined,
+            groupName: create.group ?? null,
+            memory: create.memory ?? null,
+            threadId: null,
+            source: create.source ?? null,
+            threshold: create.threshold ?? 1,
+            windowMinutes: create.windowMinutes ?? 10,
+          },
+          create.inboxOnly ? undefined : firstAssignment(create.language, create.initialMessage),
+        );
         if (create.inboxOnly)
           return {
             name,
@@ -142,9 +457,14 @@ const start = Effect.fn("bots.start")(function* (
       );
 
       const result = yield* startConversation(
+        config.stateDir,
         store,
         { action: "startThread", name, modelSelection: selection },
-        { runtimeMode, interactionMode: modes.interactionMode },
+        {
+          runtimeMode,
+          interactionMode: modes.interactionMode,
+          environmentId: caller.scope.environmentId,
+        },
       ).pipe(
         Effect.mapError((error) =>
           isBotError(error)
@@ -170,8 +490,8 @@ const handlers = {
   ),
   t3_bot_start: McpToolAccess.startsThreads(
     () => ({}),
-    ({ name, modelSelection }, modes) =>
-      start(name, modes, modelSelection).pipe(
+    ({ name, modelSelection, threadId }, modes) =>
+      start(name, modes, modelSelection, undefined, threadId).pipe(
         Effect.filterOrFail(
           (result) => result.threadId !== null,
           () => invalid("Missing bot conversation."),
@@ -179,9 +499,18 @@ const handlers = {
       ),
     refused,
   ),
+  t3_bot_memory: McpToolAccess.either(
+    (order) => order.kind === "get" || order.kind === "search" || order.kind === "history",
+    McpToolAccess.readsAsCaller(useMemory),
+    McpToolAccess.actsAsCaller(useMemory),
+  ),
   t3_bot_get: McpToolAccess.readsAsCaller(({ name, includeMemory, includeTools }) =>
     Effect.gen(function* () {
       const caller = yield* localCaller;
+      if (caller.scope.thread?.botPrincipal) {
+        if (includeMemory || includeTools) return yield* invalid("Bot not available.");
+        return yield* selfProfile(name);
+      }
       const config = yield* ServerConfig.ServerConfig;
       return yield* Bots.withStore(config.stateDir, (store) =>
         Effect.gen(function* () {
@@ -193,6 +522,9 @@ const handlers = {
             name,
             threadId,
             goal: bot.goal,
+            ...((yield* store.pendingStarts()).some((p) => p.name === name)
+              ? { startPending: true }
+              : {}),
             modelSelection: shell?.modelSelection ?? bot.pendingModel ?? null,
             group: bot.groupName ?? null,
             ...(includeMemory ? { memory: bot.memory ?? null } : {}),
@@ -202,6 +534,7 @@ const handlers = {
             source: bot.source,
             threshold: bot.threshold,
             windowMinutes: bot.windowMinutes,
+            watches: yield* store.watches.list(name),
             cases: yield* store.inbox(name),
             ...(shell && includeTools ? { tools: yield* catalog(shell) } : {}),
             ...(shell ? { toolOverrides: shell.toolOverrides ?? {} } : {}),
@@ -228,6 +561,7 @@ const handlers = {
           source,
           threshold,
           windowMinutes,
+          basicMemory,
         } = input;
         if (linkTo) {
           const target = yield* caller.threads
@@ -249,10 +583,31 @@ const handlers = {
           [goal, group, memory, source, threshold, windowMinutes, linkTo].some(
             (v) => v !== undefined,
           );
-        if (!change && paused === undefined && pinned === undefined && !input.modelSelection)
+        const requester = basicMemory === undefined ? undefined : yield* memoryCaller(caller);
+        if (
+          requester &&
+          typeof requester !== "string" &&
+          (!basicMemory ||
+            requester.name !== name ||
+            requester.threadId !== threadId ||
+            change ||
+            paused !== undefined ||
+            pinned !== undefined ||
+            input.modelSelection)
+        )
+          return yield* invalid(
+            "In a bot chat, only enable this bot's basic memory, separately. Pause it in a normal T3 chat or the bot profile.",
+          );
+        if (
+          !change &&
+          paused === undefined &&
+          pinned === undefined &&
+          basicMemory === undefined &&
+          !input.modelSelection
+        )
           return yield* invalid("Supply at least one change.");
         const config = yield* ServerConfig.ServerConfig;
-        return yield* Bots.withStore(config.stateDir, (store) =>
+        const updated = yield* Bots.withStore(config.stateDir, (store) =>
           Effect.gen(function* () {
             let selected: ModelSelection | undefined;
             const validateEventRule = (previous: string | null) =>
@@ -324,6 +679,17 @@ const handlers = {
             );
           }),
         ).pipe(Effect.mapError(mapFailure));
+        if (basicMemory === undefined || !requester) return updated;
+        // Off only pauses: erasing facts needs the explicit confirmation in the bot profile.
+        yield* BotBasicMemory.setState(
+          config.stateDir,
+          caller.scope.environmentId,
+          name,
+          basicMemory ? "on" : "paused",
+          requester,
+          threadId,
+        ).pipe(Effect.mapError(() => invalid("Basic memory is unavailable on this server.")));
+        return { ...updated, basicMemory };
       }),
   ),
   t3_bot_delete: McpToolAccess.writesThreads(
@@ -336,6 +702,22 @@ const handlers = {
           store.atDestination(name, threadId, () => store.remove(name)),
         ).pipe(Effect.mapError(botFailure));
         return { deleted: name };
+      }),
+  ),
+  t3_bot_watch: McpToolAccess.writesThreads(
+    (input) => [input.threadId],
+    (input) =>
+      Effect.gen(function* () {
+        yield* localCaller;
+        const config = yield* ServerConfig.ServerConfig;
+        const watches = yield* Bots.withStore(config.stateDir, (store) =>
+          changeWatch(store, input),
+        ).pipe(
+          Effect.mapError((error) =>
+            error._tag === "BotPanelError" ? invalid(error.message) : botFailure(error),
+          ),
+        );
+        return { watches };
       }),
   ),
   t3_bot_tools: McpToolAccess.writesThreads(
@@ -375,6 +757,7 @@ const handlers = {
     (input) =>
       Effect.gen(function* () {
         const { scope, caller } = yield* localCaller;
+        yield* (yield* OrchestratorMcpService.OrchestratorMcpService).refuseReroute(scope);
         const { name, threadId, episode, action, event, source } = input;
         if (action !== "signal" && (event || source))
           return yield* invalid("Only signal accepts event and source.");
@@ -419,6 +802,10 @@ const handlers = {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const config = yield* ServerConfig.ServerConfig;
       const caller = yield* McpInvocationContext.requireThreadScope(scope, "t3_bot_list");
+      if (caller.thread.botPrincipal) {
+        const { name, threadId, paused, pinned } = yield* selfProfile();
+        return { bots: input.all ? [{ name, threadId, paused, pinned }] : [] };
+      }
       const bots = yield* Bots.withStore(config.stateDir, (store) => store.list()).pipe(
         Effect.mapError(botFailure),
       );
@@ -449,7 +836,7 @@ const handlers = {
       const { threadId, runId } = input;
       // First apply the same scope and target checks as t3_thread_wait. Never return
       // structured output or history belonging to other conversations in this thread.
-      const waited = yield* service.waitForThread(scope, input);
+      const waited = yield* service.waitForThread(scope, { ...input, reply: true });
       const response = {
         threadId,
         runId,
@@ -459,13 +846,14 @@ const handlers = {
         answer: null,
         truncated: false,
       };
-      if (waited.timedOut || waited.status !== "completed") return response;
+      if (input.cancel || waited.timedOut || waited.status !== "completed") return response;
       const threads = yield* ThreadManagementService;
       const { messages } = yield* threads
         .getThreadRecords(threadId, ["messages"], { messageRunIds: [runId] })
         .pipe(Effect.mapError(botFailure));
       if (
         waited.runId !== runId ||
+        messages.some((m) => m.role === "user" && m.id.startsWith("bot-route:")) ||
         !messages.some(
           (m) =>
             m.role === "user" && m.runId === runId && m.senderThreadId === caller.thread.threadId,
@@ -483,6 +871,18 @@ const handlers = {
       const text = withoutWebhookUrlToken(last.text);
       const limit = input.maxChars ?? 4000;
       return { ...response, answer: text.slice(0, limit), truncated: text.length > limit };
+    }),
+  ),
+  t3_bot_answer: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { scope } = yield* localCaller;
+      return yield* (yield* OrchestratorMcpService.OrchestratorMcpService).answerBot(scope, input);
+    }),
+  ),
+  t3_bot_route: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { scope } = yield* localCaller;
+      return yield* (yield* OrchestratorMcpService.OrchestratorMcpService).routeBot(scope, input);
     }),
   ),
   t3_bot_send: McpToolAccess.writesThreads(

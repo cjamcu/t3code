@@ -88,6 +88,7 @@ import {
 import { chatMarkdownClipboardPayload } from "../../markdown-clipboard";
 import type { ChatMarkdownContextReference } from "../ChatMarkdown";
 import { cn } from "~/lib/utils";
+import { BotReplyButton, BotReplyCard, useBotReplyHighlight } from "./BotReplyCard";
 import { markdownProseDirection } from "~/textDirection";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
@@ -583,6 +584,8 @@ function UserTimelineRow({
   const gt = useGT();
   const m = useMessages();
   const { onImageExpand, onFileOpen } = ctx;
+  const replyTo = ctx.botReplies?.index.replyOf.get(row.id);
+  const replyHighlighted = useBotReplyHighlight(row.message.id);
   const coarsePointer = useMediaQuery({ pointer: "coarse" });
   // A linked environment's agent sent it from a thread there.
   const senderRef =
@@ -1022,6 +1025,7 @@ function UserTimelineRow({
         {typeof revertTurnCount === "number" && (
           <RevertUserMessageButton turnCount={revertTurnCount} messageId={row.message.id} />
         )}
+        <BotReplyButton messageId={row.message.id} author="user" text={row.message.text} />
         {copyText && (
           <MessageCopyButton
             text={contextClipboardFragment ? copyText : plainText}
@@ -1061,8 +1065,12 @@ function UserTimelineRow({
     ) : null;
   return (
     <div
-      className="group @container flex flex-col items-end gap-1"
+      className={cn(
+        "group @container flex flex-col items-end gap-1 rounded-lg",
+        replyHighlighted && "ring-2 ring-primary/50",
+      )}
       data-user-message-attribution={folded ? "agent" : undefined}
+      data-bot-reply-target={row.message.id}
     >
       {userMessage.attribution === "t3code" ? (
         <p
@@ -1086,6 +1094,7 @@ function UserTimelineRow({
           unread={row.projectedItem?.item.status === "pending"}
         />
       ) : null}
+      {replyTo ? <BotReplyCard messageId={replyTo} className="max-w-[80%]" /> : null}
       {mediaAboveText ? (
         <div className="flex max-w-[80%] justify-end">
           {/* The heading leads the media so screen readers reach it before the images. */}

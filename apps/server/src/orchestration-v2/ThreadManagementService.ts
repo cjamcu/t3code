@@ -1428,7 +1428,8 @@ const make = Effect.gen(function* () {
       ...(current.resultRun === undefined ? {} : { resultRun: current.resultRun }),
     });
     const initial = yield* evaluate(runs);
-    if (initial.settled) return settledResult(initial);
+    // A durable observer only needs a snapshot. Do not open event streams or timers.
+    if (initial.settled || input.timeoutMs === 0) return settledResult(initial);
 
     // A declined continuation records no event, so its effect settling wakes
     // the wait too.

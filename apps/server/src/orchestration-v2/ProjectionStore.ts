@@ -1578,6 +1578,7 @@ type ShellThreadRow = {
   readonly latest_run_stop_requested: number;
   readonly latest_run_background_wake: number;
   readonly latest_run_quiet_tools_json: string | null;
+  readonly latest_bot_result_at: string | null;
   readonly active_run_id: string | null;
   readonly active_run_status: string | null;
   readonly activity_run_status: string | null;
@@ -2282,6 +2283,17 @@ export function threadShellFromProjection(
     }
   }
   const latestUserMessage = userMessages[0] ?? null;
+  const localItems = activeLocalTurnItems(projection);
+  let latestBotResultAt: DateTime.Utc | undefined;
+  for (const { item } of localItems) {
+    if (
+      item.type === "system_notice" &&
+      item.botResult &&
+      item.status === "completed" &&
+      (!latestBotResultAt || DateTime.isGreaterThan(item.updatedAt, latestBotResultAt))
+    )
+      latestBotResultAt = item.updatedAt;
+  }
   const pendingBackgroundTasks = derivePendingBackgroundWork({
     latestRun,
     providerThreads: projection.providerThreads,
@@ -2390,7 +2402,8 @@ export function threadShellFromProjection(
       projection.providerThreads,
       projection.thread.activeProviderThreadId,
     ),
-    itemCount: activeLocalTurnItems(projection).length,
+    ...(latestBotResultAt && { latestBotResultAt }),
+    itemCount: localItems.length,
     visibleItemCount: projection.visibleTurnItems.length,
     createdAt: projection.thread.createdAt,
     updatedAt: projection.thread.updatedAt,
@@ -2556,6 +2569,7 @@ type ShellThreadState = {
   readonly latestRunStopRequested: boolean;
   readonly latestRunBackgroundWake: boolean;
   readonly latestRunQuiet: boolean;
+  readonly latestBotResultAt?: DateTime.Utc;
   readonly activeRunId: RunId | null;
   readonly blockedOnThreadWait: boolean;
   readonly activityRunStatus: ShellActivityRunStatus | null;
@@ -2649,6 +2663,7 @@ function shellFromState(input: {
     latestRunStopRequested: input.state.latestRunStopRequested,
     latestRunBackgroundWake: input.state.latestRunBackgroundWake,
     latestRunQuiet: input.state.latestRunQuiet,
+    ...(input.state.latestBotResultAt && { latestBotResultAt: input.state.latestBotResultAt }),
     activeRunId: input.state.activeRunId,
     blockedOnThreadWait: input.state.blockedOnThreadWait,
     activityRunStatus: input.state.activityRunStatus,
@@ -11262,6 +11277,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ) AS latest_run_stop_requested,
               ${isBackgroundWakeShellRun("presented")} AS latest_run_background_wake,
               ${quietShellRunTools("presented")} AS latest_run_quiet_tools_json,
+              (
+                SELECT MAX(notice.updated_at)
+                FROM orchestration_v2_projection_turn_items notice
+                  INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
+                JOIN orchestration_v2_projection_runs origin
+                  ON origin.thread_id = notice.thread_id AND origin.run_id = notice.run_id
+                WHERE notice.thread_id = t.thread_id AND notice.type = 'system_notice'
+                  AND notice.status = 'completed' AND origin.status <> 'rolled_back'
+                  AND json_extract(notice.payload_json, '$.botResult') = 1
+              ) AS latest_bot_result_at,
               active.run_id AS active_run_id,
               active.status AS active_run_status,
               (
@@ -12168,6 +12193,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           latestRunStopRequested,
           latestRunBackgroundWake,
           latestRunQuiet,
+          ...(row.latest_bot_result_at && {
+            latestBotResultAt: DateTime.makeUnsafe(row.latest_bot_result_at),
+          }),
           activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
           blockedOnThreadWait: deriveBlockedOnThreadWait({
             activeRun:

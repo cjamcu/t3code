@@ -1,3 +1,5 @@
+import * as BotAccess from "../bots/BotAccess.ts";
+import * as BotBasicMemory from "../bots/BotBasicMemory.ts";
 import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -28,6 +30,7 @@ export interface McpIssuedCredential {
 }
 
 export interface McpSessionRegistryShape {
+  readonly restrictedBots?: true;
   readonly issue: (request: McpCredentialRequest) => Effect.Effect<McpIssuedCredential>;
   readonly resolve: (
     rawToken: string,
@@ -61,6 +64,10 @@ interface RegistryState {
 }
 
 export interface McpSessionRegistryOptions {
+  readonly botResolver?: BotAccess.Resolve;
+  readonly botMemory?: McpInvocationContext.McpThreadCaller["botMemory"];
+  /** Ordinary profile: explicit per-bot memory for dedicated bot chats. */
+  readonly basicMemory?: BotBasicMemory.BasicMemory;
   readonly livenessWindowMs?: number;
   /** Drives both the wall and monotonic readings. */
   readonly now?: () => number;
@@ -122,6 +129,14 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const issue: McpSessionRegistryShape["issue"] = Effect.fn("McpSessionRegistry.issue")(
     function* (request) {
       const issuedAlive = yield* currentAliveMark;
+      const principal =
+        options.botResolver && !request.subagent
+          ? yield* options.botResolver(request.threadId)
+          : undefined;
+      const memoryPrincipal =
+        !options.botResolver && options.basicMemory && !request.subagent
+          ? yield* options.basicMemory.identify(request.threadId)
+          : undefined;
       const providerSessionId = yield* random.uuidV4();
       const rawToken = yield* random.randomBytes(32).pipe(Effect.map(tokenFromBytes), Effect.orDie);
       const tokenHash = yield* hashToken(rawToken);
@@ -134,22 +149,34 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           providerSessionId,
           providerInstanceId: ProviderInstanceId.make(request.providerInstanceId),
           subagent: request.subagent === true,
+          ...(principal ? { botPrincipal: principal } : {}),
+          ...(principal && options.botMemory ? { botMemory: options.botMemory } : {}),
+          ...(memoryPrincipal && options.basicMemory
+            ? { memoryPrincipal, botMemory: options.basicMemory }
+            : {}),
         },
         client: undefined,
-        capabilities: new Set<McpInvocationContext.McpCapability>([
-          "orchestration",
-          "worktree",
-          "pull-requests",
-          "issues",
-          ...(request.capabilities ?? (browserToolsAvailable ? (["preview"] as const) : [])),
-        ]),
+        capabilities: new Set<McpInvocationContext.McpCapability>(
+          options.botResolver
+            ? principal
+              ? ["orchestration"]
+              : []
+            : [
+                "orchestration",
+                "worktree",
+                "pull-requests",
+                "issues",
+                ...(request.capabilities ?? (browserToolsAvailable ? (["preview"] as const) : [])),
+              ],
+        ),
         issuedAt: issuedAlive.wallMs,
       };
-      yield* SynchronizedRef.update(state, ({ records }) => {
-        const next = new Map(records);
-        next.set(tokenHash, { tokenHash, scope, lastAlive: issuedAlive, expired: false });
-        return { records: next };
-      });
+      if (!options.botResolver || principal)
+        yield* SynchronizedRef.update(state, ({ records }) => {
+          const next = new Map(records);
+          next.set(tokenHash, { tokenHash, scope, lastAlive: issuedAlive, expired: false });
+          return { records: next };
+        });
       return {
         config: {
           environmentId,
@@ -171,6 +198,13 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     if (rawToken.length === 0) return undefined;
     const tokenHash = yield* hashToken(rawToken);
     const alive = yield* currentAliveMark;
+    if (options.botResolver) {
+      const snapshot = (yield* SynchronizedRef.get(state)).records.get(tokenHash);
+      const issued = snapshot?.scope.thread.botPrincipal;
+      if (!snapshot || !issued || snapshot.expired) return undefined;
+      const current = yield* options.botResolver(snapshot.scope.thread.threadId);
+      if (!BotAccess.matches(issued, current)) return undefined;
+    }
     return yield* SynchronizedRef.modify(state, ({ records }) => {
       const record = records.get(tokenHash);
       if (!record || record.expired) return [undefined, { records }] as const;
@@ -192,6 +226,12 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         const next = new Map(records);
         for (const [tokenHash, record] of records) {
           if (record.scope.thread.threadId === threadId) {
+            // Quarantined sessions need a fresh identity check and token after expiry.
+            if (
+              options.botResolver &&
+              (record.expired || idleMs(record.lastAlive, alive) > livenessWindowMs)
+            )
+              continue;
             next.set(tokenHash, { ...record, lastAlive: alive, expired: false });
           }
         }
@@ -206,6 +246,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     }));
 
   return McpSessionRegistry.of({
+    ...(options.botResolver ? { restrictedBots: true as const } : {}),
     issue,
     resolve,
     touch,
@@ -223,23 +264,50 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
 
 let activeMcpSessionRegistry: McpSessionRegistryShape | undefined;
 
-const make = Effect.acquireRelease(
-  makeWithOptions().pipe(
-    Effect.tap((registry) =>
-      Effect.sync(() => {
-        activeMcpSessionRegistry = registry;
-      }),
+const make = (options: McpSessionRegistryOptions) =>
+  Effect.acquireRelease(
+    makeWithOptions(options).pipe(
+      Effect.tap((registry) =>
+        Effect.sync(() => {
+          activeMcpSessionRegistry = registry;
+        }),
+      ),
     ),
-  ),
-  (registry) =>
-    Effect.sync(() => {
-      if (activeMcpSessionRegistry === registry) {
-        activeMcpSessionRegistry = undefined;
-      }
-    }),
-);
+    (registry) =>
+      Effect.sync(() => {
+        if (activeMcpSessionRegistry === registry) {
+          activeMcpSessionRegistry = undefined;
+        }
+      }),
+  );
 
-export const layer = Layer.effect(McpSessionRegistry, make);
+export const layer = Layer.effect(McpSessionRegistry, make({}));
+/** The ordinary profile, with explicit basic memory for dedicated bot chats. */
+export const basicMemoryLayer = (stateDir: string) =>
+  Layer.effect(
+    McpSessionRegistry,
+    Effect.gen(function* () {
+      const environmentId = yield* (yield* ServerEnvironment.ServerEnvironment).getEnvironmentId;
+      return yield* make({ basicMemory: yield* BotBasicMemory.make(stateDir, environmentId) });
+    }),
+  );
+export const restrictedLayer = (
+  access: Effect.Success<typeof BotAccess.make>,
+  botMemory?: McpSessionRegistryOptions["botMemory"],
+) =>
+  Layer.effect(
+    McpSessionRegistry,
+    Effect.gen(function* () {
+      const environmentId = yield* (yield* ServerEnvironment.ServerEnvironment).getEnvironmentId;
+      if (!(yield* access.enroll(environmentId)))
+        return yield* Effect.die("Bot access belongs to another environment.");
+      return yield* make({
+        botMemory,
+        botResolver: (threadId) =>
+          access.resolve(environmentId, threadId).pipe(Effect.orElseSucceed(() => undefined)),
+      });
+    }),
+  );
 
 export const touchActiveMcpThread = (threadId: ThreadId): Effect.Effect<void> =>
   activeMcpSessionRegistry ? activeMcpSessionRegistry.touch(threadId) : Effect.void;

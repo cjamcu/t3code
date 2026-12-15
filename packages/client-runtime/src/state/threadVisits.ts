@@ -24,6 +24,7 @@ interface VisitedShell {
   readonly lastVisitedAt?: string | null | undefined;
   readonly opens?: { readonly openedAt: number } | null | undefined;
   readonly latestRun: { readonly completedAt: string | null } | null;
+  readonly latestBotResultAt?: string;
   /**
    * When a wake the user is looking at took effect. Any wake newer than
    * `lastVisitedAt` bypasses the streaming throttle (and advances the watermark
@@ -288,10 +289,14 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
           lastDispatchedUpdatedAt === null ? -Infinity : Date.parse(lastDispatchedUpdatedAt),
         );
         const hasUnseenWake = !Number.isNaN(wokeAtMs) && wokeAtMs > wakeSeenAtMs;
+        // Like a wake, a result on an earlier turn needs an immediate visit even during streaming.
+        const hasUnseenResult =
+          shell.latestBotResultAt && Date.parse(shell.latestBotResultAt) > wakeSeenAtMs;
         if (
           retryPending ||
           hasUnseenCompletion ||
           hasUnseenWake ||
+          hasUnseenResult ||
           elapsed >= VISIT_DISPATCH_THROTTLE_MS
         ) {
           dispatch(shell, visitedAt, false);

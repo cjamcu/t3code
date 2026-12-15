@@ -1,0 +1,409 @@
+import type { Sink } from "./BotFollowups.ts";
+import {
+  CommandId,
+  DEFAULT_BOT_POLL_SECONDS,
+  MessageId,
+  ThreadId,
+  isProviderNativeSubagentThread,
+  type McpHttpTransport,
+  type ProjectId,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { ExecutorGmail, executorCommand } from "./ExecutorGmail.ts";
+import * as Clock from "effect/Clock";
+import * as Schema from "effect/Schema";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Layer from "effect/Layer";
+import { ServerConfig } from "../config.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { McpClientOAuth } from "../mcp/McpClientOAuth.ts";
+import { resolveAgentTools } from "../mcp/resolveAgentTools.ts";
+import { environmentReferenceNames } from "../mcp/mcpEnvironmentReferences.ts";
+import { digest, FeedFailure, isFeedFailure, McpEvents } from "./McpEvents.ts";
+import { type Adapter, Adapters, EventSource, route } from "./EventSources.ts";
+import type { WatchRow } from "./WatchStore.ts";
+import * as Bots from "./Bots.ts";
+
+type Source = EventSource | ExecutorGmail;
+type Access = {
+  binding: string;
+  partition?: string;
+  revision?: string;
+  projectId: ProjectId;
+  open: () => Source;
+};
+type Authorized = { watch: WatchRow; access: Access };
+type Live = {
+  revision: string | undefined;
+  source: Source;
+  scope: string;
+  uri: string;
+  created: number;
+  lastRead: number;
+};
+const attempt = <A>(run: () => Promise<A> | Effect.Effect<A, FeedFailure>) =>
+  Effect.suspend(() => {
+    const op = run();
+    if (Effect.isEffect(op)) return op;
+    return Effect.tryPromise({
+      try: () => op,
+      catch: (error) => (isFeedFailure(error) ? error : FeedFailure.ofMessage("disconnected")),
+    });
+  });
+const stop = (source: Source) => attempt(() => source.close()).pipe(Effect.ignore);
+const decodeAdapters = Schema.decodeEffect(Adapters);
+const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const idle = { choices: [], feed: null, version: null };
+
+export function makeWorker(
+  authorize: (watch: WatchRow) => Effect.Effect<Access | string>,
+  deliver: (
+    project: ProjectId,
+    delivery: Extract<Bots.Outcome, { status: "sending" }>,
+  ) => Effect.Effect<boolean>,
+  isolated?: Sink,
+) {
+  const active = new Map<string, Live>();
+  const retry = new Map<string, { at: number; delay: number; reason: string }>();
+  const remove = Effect.fn("WatchWorker.remove")(function* (key: string) {
+    const live = active.get(key);
+    active.delete(key);
+    if (live) yield* stop(live.source);
+  });
+  const shutdown = () =>
+    Effect.forEach([...active.keys()], remove, { discard: true, concurrency: 4 });
+
+  const tick = Effect.fn("WatchWorker.tick")(function* (store: Bots.Bots["Service"]) {
+    const now = yield* Clock.currentTimeMillis;
+    const groups = new Map<string, Authorized[]>();
+    const watches = store.watches;
+    for (const watch of yield* watches.rows()) {
+      if (watch.paused || watch.disabled) continue;
+      const access = yield* authorize(watch);
+      if (typeof access === "string" || (watch.binding && watch.binding !== access.binding)) {
+        yield* watches.report(watch, {
+          ...idle,
+          status: typeof access === "string" ? access : "account",
+        });
+        continue;
+      }
+      // A denied Gmail grant must not delay any other account on the same bridge.
+      const groupKey = access.partition
+        ? digest(encode([access.binding, access.partition]))
+        : access.binding;
+      const group = groups.get(groupKey) ?? [];
+      group.push({ watch, access });
+      groups.set(groupKey, group);
+    }
+    for (const key of retry.keys()) if (!groups.has(key)) retry.delete(key);
+    for (const [key, live] of active) {
+      const group = groups.get(key.split(":")[0]!);
+      if (!group || group[0]?.access.revision !== live.revision || now - live.created > 900000)
+        yield* remove(key);
+    }
+    yield* Effect.forEach(
+      [...groups],
+      ([groupKey, entries]) =>
+        Effect.gen(function* () {
+          const binding = entries[0]!.access.binding;
+          const previous = retry.get(groupKey);
+          if (
+            previous?.reason === "choose" &&
+            previous.at > now &&
+            entries.every((e) => e.watch.status === "choose")
+          )
+            return;
+          if (previous && previous.reason !== "choose" && previous.at > now) {
+            for (const { watch } of entries)
+              yield* watches.report(watch, { ...idle, status: previous.reason });
+            return;
+          }
+          const known = [...active.entries()].find(([key]) => key.startsWith(groupKey + ":"))?.[1];
+          const transient = new Set<Source>();
+          const open = Effect.fn("WatchWorker.open")(function* () {
+            const source = yield* Effect.try({
+              try: entries[0]!.access.open,
+              catch: () => FeedFailure.ofMessage("permission"),
+            });
+            transient.add(source);
+            yield* attempt(() => source.discover());
+            return source;
+          });
+          yield* Effect.gen(function* () {
+            const catalog = known?.source ?? (yield* open());
+            const choices = catalog.resources
+              .slice(0, 50)
+              .map(({ key, label }) => ({ key, label }));
+            const version = catalog.client.version;
+            const feeds = new Map<string, Authorized[]>();
+            for (const entry of entries) {
+              const resource = catalog.select(entry.watch);
+              if (!resource) {
+                yield* watches.report(
+                  entry.watch,
+                  { status: "choose", choices, feed: null, version },
+                  binding,
+                );
+                continue;
+              }
+              const account = digest(resource.account ?? "default");
+              if (entry.watch.account && entry.watch.account !== account) {
+                yield* watches.report(entry.watch, { ...idle, status: "account" });
+                continue;
+              }
+              if (!entry.watch.account && !(yield* watches.pin(entry.watch, binding, account)))
+                continue;
+              const key = groupKey + ":" + resource.key;
+              const list = feeds.get(key) ?? [];
+              list.push(entry);
+              feeds.set(key, list);
+            }
+            for (const key of active.keys())
+              if (key.startsWith(groupKey + ":") && !feeds.has(key)) yield* remove(key);
+            for (const [key, members] of feeds) {
+              let live = active.get(key);
+              if (!live) {
+                const source = transient.has(catalog) ? catalog : yield* open();
+                const resource = source.select(members[0]!.watch);
+                if (
+                  !resource ||
+                  key !== groupKey + ":" + resource.key ||
+                  resource.account !== catalog.select(members[0]!.watch)?.account
+                )
+                  return yield* FeedFailure.ofMessage("account");
+                const scope = digest(encode([binding, resource.uri, resource.account]));
+                yield* attempt(() => source.start(resource, scope));
+                live = {
+                  revision: members[0]!.access.revision,
+                  source,
+                  scope,
+                  uri: resource.uri,
+                  created: now,
+                  lastRead: source.subscribed ? -Infinity : yield* watches.lastPoll(scope),
+                };
+                active.set(key, live);
+                transient.delete(source);
+              }
+              const { source, scope, uri } = live;
+              const resource = source.resources.find((r) => r.uri === uri)!;
+              if (source.client.failure) return yield* FeedFailure.ofMessage(source.client.failure);
+              yield* attempt(() => source.renew(now));
+              const allowed = members.filter(({ watch }) => source.subscribed || watch.polling);
+              // All consenting bots see the same batch. Slower schedules must not miss
+              // events when a faster bot advances the shared cursor.
+              const interval = allowed.reduce<WatchRow["pollIntervalSeconds"]>(
+                (seconds, m) =>
+                  m.watch.pollIntervalSeconds < seconds ? m.watch.pollIntervalSeconds : seconds,
+                allowed[0]?.watch.pollIntervalSeconds ?? DEFAULT_BOT_POLL_SECONDS,
+              );
+              if (
+                allowed.length &&
+                (source.subscribed ? source.client.dirty : now - live.lastRead >= interval * 1000)
+              ) {
+                source.client.dirty = false;
+                const [checkpoint] = yield* watches.checkpoint(scope);
+                const batch = yield* attempt(() =>
+                  source.read(resource, checkpoint?.cursor ?? null),
+                );
+                const unseen = yield* watches.unseen(
+                  scope,
+                  batch.events.map((event) => event.id),
+                );
+                // Confined sessions consume only typed evidence through their own capability.
+                // Never forward a second copy to the ordinary agent or let a feed name grant access.
+                if (isolated && checkpoint && resource.account) {
+                  for (const { watch } of allowed) {
+                    const current = yield* authorize(watch);
+                    if (
+                      typeof current === "string" ||
+                      current.binding !== binding ||
+                      current.revision !== live.revision
+                    )
+                      continue;
+                    const events = batch.events.flatMap((event) =>
+                      event.evidence && unseen.has(event.id) && route([watch], event)
+                        ? [{ id: event.id, evidence: event.evidence }]
+                        : [],
+                    );
+                    if (events.length)
+                      yield* isolated({
+                        watchId: watch.id,
+                        binding,
+                        account: digest(resource.account),
+                        resource: resource.key,
+                        feed: scope,
+                        events,
+                      }).pipe(Effect.mapError(() => FeedFailure.ofMessage("permission")));
+                  }
+                }
+                const ignored: string[] = [];
+                for (const event of batch.events) {
+                  if (!unseen.delete(event.id)) continue;
+                  const winner =
+                    checkpoint && !isolated
+                      ? route(
+                          allowed.map((m) => m.watch),
+                          event,
+                        )
+                      : undefined;
+                  if (!winner) {
+                    ignored.push(event.id);
+                    continue;
+                  }
+                  const current = yield* authorize(winner);
+                  if (typeof current === "string" || current.binding !== binding)
+                    return yield* FeedFailure.ofMessage("permission");
+                  const outcome = yield* store.receive(winner, scope, event.id, event.reference);
+                  if (outcome.status === "sending") {
+                    const sent = yield* deliver(current.projectId, outcome);
+                    yield* store.finish(outcome, sent);
+                  }
+                }
+                if (ignored.length) yield* watches.skip(scope, ignored);
+                if (!checkpoint || checkpoint.cursor !== batch.cursor)
+                  yield* watches.advance(scope, batch.cursor);
+                if (source.client.failure)
+                  return yield* FeedFailure.ofMessage(source.client.failure);
+                if (!source.subscribed) yield* watches.markPoll(scope, now);
+                live.lastRead = now;
+              }
+              for (const { watch } of members) {
+                const status = source.subscribed
+                  ? (source.adapter?.lease?.kind ?? "listening")
+                  : watch.polling
+                    ? "polling"
+                    : "read-only";
+                yield* watches.report(
+                  watch,
+                  {
+                    status,
+                    version,
+                    choices,
+                    feed: resource.label,
+                    ...(status === "polling" ? { effectivePollIntervalSeconds: interval } : {}),
+                  },
+                  binding,
+                );
+              }
+            }
+            if (!feeds.size) {
+              // Waiting for a human to disambiguate should not keep opening MCP sessions.
+              retry.set(groupKey, { at: now + 60000, delay: 5000, reason: "choose" });
+            } else retry.delete(groupKey);
+          }).pipe(
+            Effect.catch((error) =>
+              Effect.gen(function* () {
+                const reason = isFeedFailure(error) ? error.message : "unavailable";
+                for (const key of active.keys())
+                  if (key.startsWith(groupKey + ":")) yield* remove(key);
+                const delay = Math.min(300000, (previous?.delay ?? 5000) * 2);
+                retry.set(groupKey, { reason, delay, at: now + delay });
+                for (const { watch } of entries)
+                  yield* watches.report(watch, { ...idle, status: reason });
+              }),
+            ),
+            Effect.ensuring(
+              Effect.suspend(() => Effect.forEach(transient, stop, { discard: true })),
+            ),
+          );
+        }),
+      { discard: true, concurrency: 4 },
+    );
+  });
+  return { tick, shutdown };
+}
+
+export const queueToBot =
+  (threads: ThreadManagementService["Service"]): Parameters<typeof makeWorker>[1] =>
+  (projectId, outcome) =>
+    threads
+      .sendToThread({
+        projectId,
+        threadId: ThreadId.make(outcome.threadId),
+        commandId: CommandId.make("bot-event:" + outcome.key),
+        messageId: MessageId.make("bot-event:" + outcome.key),
+        text: outcome.message,
+        attachments: [],
+        mode: "queue",
+        createdBy: "system",
+        creationSource: "server",
+      })
+      .pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+
+export const layer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const { stateDir } = yield* ServerConfig;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const threads = yield* ThreadManagementService;
+    const settings = yield* ServerSettingsService;
+    const oauth = yield* McpClientOAuth;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = path.join(stateDir, "bots");
+    const file = path.join(dir, "adapters.json");
+    let adapters: readonly Adapter[] = [];
+    const authorize = Effect.fn("WatchWorker.authorize")(
+      function* (watch: WatchRow): Effect.fn.Return<Access | string, unknown> {
+        const shell = yield* threads.getThreadShell(ThreadId.make(watch.threadId));
+        if (!shell || shell.deletedAt || shell.archivedAt || isProviderNativeSubagentThread(shell))
+          return "permission";
+        const config = yield* settings.getSettings;
+        const server = resolveAgentTools(config, shell.projectId, shell.toolOverrides).servers.find(
+          (s) => s.name === watch.server,
+        );
+        if (!server) return "permission";
+        if (environmentReferenceNames([server]).length) return "unresolved";
+        if (server.transport.type === "stdio") {
+          const host = config.mcpServers[server.name];
+          if (
+            server.name !== "executor" ||
+            !host?.enabled ||
+            encode(host.transport) !== encode(server.transport)
+          )
+            return "transport";
+          const command = executorCommand(server.transport);
+          if (!command) return "transport";
+          return {
+            binding: digest(encode([server.name, server.transport])),
+            partition: watch.resource ?? "",
+            projectId: shell.projectId,
+            open: () => new ExecutorGmail(command, spawner),
+          };
+        }
+        const signed = yield* oauth.holdsToken(server);
+        if (signed && !config.mcpGatewayEnabled) return "permission";
+        const grant = signed ? yield* oauth.eventGrant(server) : undefined;
+        const token = grant?.token;
+        const transport: McpHttpTransport = server.transport;
+        if ((signed || transport.oauth) && !token) return "permission";
+        const adapter = adapters.find((a) => a.server === server.name && a.url === transport.url);
+        const binding = digest(encode([server.name, transport, grant?.id, adapter]));
+        return {
+          binding,
+          revision: digest(token ?? ""),
+          projectId: shell.projectId,
+          open: () => new EventSource(new McpEvents(transport, token), adapter),
+        };
+      },
+      Effect.orElseSucceed(() => "permission"),
+    );
+    const worker = makeWorker(authorize, queueToBot(threads));
+    const reconcile = Effect.gen(function* () {
+      if (!(yield* fs.exists(path.join(dir, "bots.sqlite")))) return yield* worker.shutdown();
+      adapters = (yield* fs.exists(file))
+        ? yield* decodeAdapters(yield* fs.readFileString(file))
+        : [];
+      yield* Bots.withStore(stateDir, worker.tick);
+    }).pipe(Effect.catch(() => worker.shutdown()));
+    yield* Effect.addFinalizer(() => worker.shutdown());
+    yield* Effect.forkScoped(
+      Effect.forever(reconcile.pipe(Effect.andThen(Effect.sleep("5 seconds")))),
+    );
+  }),
+);

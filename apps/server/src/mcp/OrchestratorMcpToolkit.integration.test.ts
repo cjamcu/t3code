@@ -52,6 +52,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as BotBasicMemory from "../bots/BotBasicMemory.ts";
 import * as Bots from "../bots/Bots.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import * as BotPanel from "../bots/BotPanel.ts";
@@ -260,6 +261,9 @@ describe("orchestrator MCP toolkit", () => {
         readonly threadId: ThreadId;
         readonly fields: ReadonlyArray<string>;
       }> = [];
+      // The parent replay has no frames for a new bot provider. Exercise the
+      // undelivered path at the transport boundary. ThreadLaunchService tests real dispatch.
+      const starts: ThreadManagementService.ThreadManagementSendInput[] = [];
       const layerOrchestration = Layer.merge(
         layerOrchestrator,
         Layer.effect(
@@ -268,6 +272,16 @@ describe("orchestrator MCP toolkit", () => {
             const service = yield* ThreadManagementService.ThreadManagementService;
             return ThreadManagementService.ThreadManagementService.of({
               ...service,
+              sendToThread: (input) => {
+                if (!input.messageId.startsWith("bot-start:")) return service.sendToThread(input);
+                starts.push(input);
+                return Effect.fail(
+                  new ThreadManagementService.ThreadManagementNoSteerableRunError({
+                    threadId: input.threadId,
+                    mode: "steer",
+                  }),
+                );
+              },
               getThreadRecords: (threadId, fields, filter) =>
                 Effect.sync(() => threadRecordReads.push({ threadId, fields })).pipe(
                   Effect.andThen(service.getThreadRecords(threadId, fields, filter)),
@@ -575,7 +589,10 @@ describe("orchestrator MCP toolkit", () => {
             })).isError,
           ).toBe(true);
           const made = yield* invoke("t3_bot_create", create);
+          const memory = () => BotBasicMemory.statuses(config.stateDir, invocation.environmentId);
+          expect((yield* memory()).get("Docs")?.state).toBe("on");
           expect(made.structuredContent).toEqual({
+            startPending: true,
             name: "Docs",
             group: "Writing",
             modelSelection: reviewSelection,
@@ -594,6 +611,17 @@ describe("orchestrator MCP toolkit", () => {
           });
           expect(launches[0]?.initialMessage).toBeUndefined();
           const created = yield* Bots.withStore(config.stateDir, (store) => store.get("Docs"));
+          expect(starts).toHaveLength(1);
+          expect(starts[0]!.text).toContain("solo lectura");
+          expect(starts[0]!.text).not.toContain("Be concise");
+          expect(starts[0]!.messageId).toMatch(/^bot-start:/);
+          expect(
+            (yield* invoke("t3_bot_start", { name: "Docs", threadId: created.threadId }))
+              .structuredContent,
+          ).toMatchObject({ threadId: created.threadId, startPending: true });
+          expect(starts).toHaveLength(2);
+          expect(starts[1]).toEqual(starts[0]);
+          expect(launches).toHaveLength(1);
           expect(created).toMatchObject({
             goal: "Review docs",
             memory: "Be concise",
@@ -612,6 +640,40 @@ describe("orchestrator MCP toolkit", () => {
             ],
           });
           const docs = { name: "Docs", threadId: created.threadId };
+          const watch = {
+            ...docs,
+            server: "mock-feed",
+            operation: "save",
+            instruction: "Watch for invoices",
+          };
+          expect((yield* invoke("t3_bot_watch", watch)).structuredContent).toMatchObject({
+            watches: [{ status: "pending", polling: false, pollIntervalSeconds: 300 }],
+          });
+          const interval = { ...docs, server: watch.server, operation: "interval" };
+          expect(
+            (yield* invoke("t3_bot_watch", { ...interval, pollIntervalSeconds: 15 }))
+              .structuredContent,
+          ).toMatchObject({
+            watches: [{ instruction: watch.instruction, polling: false, pollIntervalSeconds: 15 }],
+          });
+          expect(
+            yield* Effect.flip(invoke("t3_bot_watch", { ...interval, pollIntervalSeconds: 0 })),
+          ).toMatchObject({ code: -32602 });
+          expect((yield* invoke("t3_bot_get", { name: "Docs" })).structuredContent).toMatchObject({
+            watches: [{ pollIntervalSeconds: 15 }],
+          });
+          expect((yield* invoke("t3_bot_watch", { ...watch, threadId: "stale" })).isError).toBe(
+            true,
+          );
+          expect(
+            (yield* BotPanel.manage(config.stateDir, { action: "list" })).watches,
+          ).toHaveLength(1);
+          expect(
+            (yield* invoke("t3_bot_watch", { ...watch, operation: "pause" })).structuredContent,
+          ).toMatchObject({ watches: [{ status: "paused" }] });
+          expect(
+            (yield* invoke("t3_bot_watch", { ...watch, operation: "remove" })).structuredContent,
+          ).toEqual({ watches: [] });
           expect((yield* invoke("t3_bot_get", { name: "Docs" })).structuredContent).toMatchObject({
             modelSelection: reviewSelection,
           });
@@ -735,6 +797,8 @@ describe("orchestrator MCP toolkit", () => {
             runtimeMode: "auto",
             modelSelection: reviewSelection,
           });
+          expect(starts).toHaveLength(2);
+          expect((yield* memory()).get("Intake")?.state).toBe("on");
           expect((yield* invoke("t3_bot_delete", inbox)).isError).toBe(true);
           expect((yield* invoke("t3_bot_update", { ...inbox, paused: true })).isError).toBe(true);
           expect((yield* invoke("t3_bot_delete", docs)).structuredContent).toEqual({

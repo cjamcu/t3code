@@ -3453,6 +3453,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           text: queuedMessage.text,
           attachments: queuedMessage.attachments,
           ...(queuedMessage.context ? { context: queuedMessage.context } : {}),
+          ...(queuedMessage.replyTo ? { replyTo: queuedMessage.replyTo } : {}),
           createdBy: queuedMessage.createdBy,
           creationSource: queuedMessage.creationSource,
           ...(queuedMessage.scheduledTaskId === undefined
@@ -4092,6 +4093,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { modelSelection: steer?.modelSelection ?? run.modelSelection }),
         text: message.text,
         ...(message.context ? { context: message.context } : {}),
+        ...(message.replyTo ? { replyTo: message.replyTo } : {}),
         attachments: message.attachments,
         ...(message.delegatedCompletion === undefined
           ? {}
@@ -7288,6 +7290,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
     readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
+    readonly replyTo?: MessageId | undefined;
     readonly createdBy: OrchestrationV2ConversationMessage["createdBy"];
     readonly creationSource: OrchestrationV2ConversationMessage["creationSource"];
     readonly scheduledTaskId?: OrchestrationV2ConversationMessage["scheduledTaskId"];
@@ -7457,6 +7460,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           text: input.text,
           attachments: input.attachments,
           ...(input.context ? { context: input.context } : {}),
+          ...(input.replyTo ? { replyTo: input.replyTo } : {}),
           streaming: false,
           createdAt: now,
           updatedAt: now,
@@ -7493,6 +7497,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           text: input.text,
           attachments: input.attachments,
           ...(input.context ? { context: input.context } : {}),
+          ...(input.replyTo ? { replyTo: input.replyTo } : {}),
           ...(messageInput.modelSwitch === undefined
             ? {}
             : { modelSwitch: messageInput.modelSwitch }),
@@ -8141,12 +8146,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  // A reply names its original by ID only. Refuse IDs from other threads so no
+  // client can pull another chat's text into this thread's previews or prompts.
+  const ensureReplyInThread = Effect.fn("Orchestrator.ensureReplyInThread")(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    replyTo: MessageId,
+  ) {
+    const { messages } = yield* projectionStore
+      .getThreadRecords(command.threadId, ["messages"], { messageIds: [replyTo] })
+      .pipe(mapDispatchError(command));
+    if (
+      replyTo === command.messageId ||
+      !messages.some((message) => message.id === replyTo && message.threadId === command.threadId)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "The message this replies to is not in this thread.",
+      });
+    }
+  });
+
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
+    if (command.replyTo !== undefined) yield* ensureReplyInThread(command, command.replyTo);
     const keepRunIds = [
       command.manualContinuationOfRunId,
       command.restartContinuationOfRunId,
@@ -8176,6 +8203,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         : undefined,
     );
+    // The launch and the first user assignment can race. Decide under the dispatch lock,
+    // after receipt replay, so a manual assignment can never acquire a second kickoff.
+    if (
+      command.createdBy === "system" &&
+      command.messageId.startsWith("bot-start:") &&
+      (projection.runs.length ||
+        projection.messages.length ||
+        (yield* projectionStore.getMessageCount(command.threadId).pipe(mapDispatchError(command))) >
+          0)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "This conversation already has an assignment.",
+      });
+    }
     if (command.steerFollowUpOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
       if (
@@ -8958,6 +9001,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         messageId: command.messageId,
         text: dispatchText,
         ...(command.context ? { context: command.context } : {}),
+        ...(command.replyTo ? { replyTo: command.replyTo } : {}),
         attachments: command.attachments,
         createdBy: command.createdBy,
         creationSource: command.creationSource,
@@ -9302,6 +9346,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         role: "user",
         text: dispatchText,
         ...(command.context ? { context: command.context } : {}),
+        ...(command.replyTo ? { replyTo: command.replyTo } : {}),
         attachments: command.attachments,
         streaming: false,
         createdAt: now,
@@ -9730,6 +9775,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         role: "user",
         text: dispatchText,
         ...(command.context ? { context: command.context } : {}),
+        ...(command.replyTo ? { replyTo: command.replyTo } : {}),
         attachments: command.attachments,
         streaming: false,
         createdAt: now,
@@ -9765,6 +9811,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         inputIntent: "turn_start",
         text: dispatchText,
         ...(command.context ? { context: command.context } : {}),
+        ...(command.replyTo ? { replyTo: command.replyTo } : {}),
         attachments: command.attachments,
         ...(freshContext ? { freshContext: true } : {}),
         ...(run.contextHandoffId === null ? modelSwitchSince(projection, modelSelection) : {}),
@@ -10575,6 +10622,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       role: "user",
       text: dispatchText,
       ...(command.context ? { context: command.context } : {}),
+      ...(command.replyTo ? { replyTo: command.replyTo } : {}),
       attachments: command.attachments,
       streaming: false,
       createdAt: now,
@@ -10610,6 +10658,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       inputIntent: "turn_start",
       text: dispatchText,
       ...(command.context ? { context: command.context } : {}),
+      ...(command.replyTo ? { replyTo: command.replyTo } : {}),
       attachments: command.attachments,
       ...(run.contextHandoffId === null
         ? modelSwitchSince(
@@ -13786,6 +13835,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       text: queuedMessage.text,
       attachments: queuedMessage.attachments,
       ...(queuedMessage.context ? { context: queuedMessage.context } : {}),
+      ...(queuedMessage.replyTo ? { replyTo: queuedMessage.replyTo } : {}),
       createdBy: queuedMessage.createdBy,
       creationSource: queuedMessage.creationSource,
       ...(queuedMessage.scheduledTaskId === undefined

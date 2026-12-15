@@ -7448,6 +7448,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const listedBackgroundTaskIds = yield* Ref.make(new Set<string>());
         // Roster entries carry only Claude's task id; the timeline item is keyed by the tool call.
         const toolUseIdsByTaskId = yield* Ref.make(new Map<string, string>());
+        // The run whose turn called the tool, so a wake can name the request it continues.
+        const launchRunIdsByTaskId = yield* Ref.make(new Map<string, RunId>());
         const claudeMonitors = yield* Ref.make<{
           readonly calls: ReadonlySet<string>;
           readonly tasks: ReadonlyMap<
@@ -12261,11 +12263,24 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             return;
           }
           const reports = yield* takeWakeReports(nativeThreadId);
-          const notification = backgroundWorkNotification(
+          const reported = backgroundWorkNotification(
             monitorEvent
               ? [{ kind: "monitor", outcome: "updated" }]
               : [...(reports?.values() ?? [])].map((entry) => entry.report),
           );
+          // Name the launching run only when every finished task came from the same one.
+          const launchRuns = yield* Ref.get(launchRunIdsByTaskId);
+          const sourceRunIds = new Set(
+            [...(reports?.keys() ?? [])].map((taskId) => launchRuns.get(taskId)),
+          );
+          const [sourceRunId] = sourceRunIds;
+          const notification =
+            reported !== null &&
+            reported.sourceRunId === undefined &&
+            sourceRunIds.size === 1 &&
+            sourceRunId !== undefined
+              ? { ...reported, sourceRunId }
+              : reported;
           yield* Effect.logInfo("orchestration-v2.claude-wake-turn-detected", {
             providerSessionId: input.providerSessionId,
             threadId: route.threadId,
@@ -12565,6 +12580,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 }
                 return updated;
               });
+              const launchRunId = input.activeContext?.toolCalls.has(toolUseId)
+                ? input.activeContext.input.runId
+                : undefined;
+              if (launchRunId !== undefined) {
+                yield* Ref.update(launchRunIdsByTaskId, (current) => {
+                  const updated = new Map(current).set(message.task_id, launchRunId);
+                  for (const oldest of updated.keys()) {
+                    if (updated.size <= 64) break;
+                    updated.delete(oldest);
+                  }
+                  return updated;
+                });
+              }
             }
             if (message.is_backgrounded === false) {
               return false;
@@ -15424,7 +15452,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           nativeThreadId: string,
           queryPolicy: Effect.Success<ReturnType<typeof queryPolicyForTurn>>,
         ) {
-          const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+          const mcpSession = turnInput.runtimePolicy.botReview
+            ? undefined
+            : yield* mcpSessions.read(turnInput.threadId);
           // Claude Code defers its goal Stop hook only for its own background tasks, so a goal
           // re-prompts in a loop while T3 work that will wake this thread is still running.
           const onStop: HookCallback = (hookInput) =>
@@ -15452,15 +15482,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ? {}
               : { allowedTools: queryPolicy.allowedTools }),
           });
-          const openedQueryPolicyKey = claudeEffectiveQueryPolicyKey(
-            queryPolicy,
-            mcpOverrides,
-            turnInput.runtimePolicy.workspace,
-          );
-          const queryPolicyKeyWithoutWorkspace = claudeEffectiveQueryPolicyKey(
-            queryPolicy,
-            mcpOverrides,
-          );
+          // A read-only startup must never reuse a normal process or leak its restrictions to later turns.
+          const policyPrefix = turnInput.runtimePolicy.botReview ? "bot-review:" : "";
+          const openedQueryPolicyKey =
+            policyPrefix +
+            claudeEffectiveQueryPolicyKey(
+              queryPolicy,
+              mcpOverrides,
+              turnInput.runtimePolicy.workspace,
+            );
+          const queryPolicyKeyWithoutWorkspace =
+            policyPrefix + claudeEffectiveQueryPolicyKey(queryPolicy, mcpOverrides);
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
           // Continuations keep the live process regardless of selection; one the process can
@@ -15469,6 +15501,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             existing !== null &&
             existing.nativeThreadId === nativeThreadId &&
             !existing.stopping &&
+            !turnInput.runtimePolicy.botReview &&
             isClaudeProviderContinuationTurn(turnInput)
           ) {
             const continuationSelection = compileClaudeModelSelection(
@@ -15736,7 +15769,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
-            claudeInChrome,
+            claudeInChrome: !turnInput.runtimePolicy.botReview && claudeInChrome,
           });
           if (shouldResume) {
             yield* adoptClaudeSessionTaskList({
@@ -15762,7 +15795,21 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 .open({
                   threadId: turnInput.threadId,
                   providerSessionId: input.providerSessionId,
-                  options: queryOptions,
+                  options: turnInput.runtimePolicy.botReview
+                    ? {
+                        ...queryOptions,
+                        strictMcpConfig: true,
+                        mcpServers: {},
+                        settingSources: [],
+                        tools: [...CLAUDE_READ_ONLY_ALLOWED_TOOLS],
+                        extraArgs: {},
+                        plugins: [],
+                        additionalDirectories: [],
+                        settings: {},
+                        allowedTools: [],
+                        permissionMode: "dontAsk",
+                      }
+                    : queryOptions,
                   ...(turnInput.resume ? { resume: true } : {}),
                   onStartupPhase: (phase) => reportStartupPhase(phase ?? openPhase),
                 })

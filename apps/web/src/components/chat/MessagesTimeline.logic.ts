@@ -1447,6 +1447,9 @@ function deriveTurnFolds(input: {
       }
       if (
         entry.id === visibleCompactionId ||
+        (entry.kind === "work" &&
+          entry.entry.structuredPayload?.type === "system_notice" &&
+          entry.entry.structuredPayload.botResult) ||
         timelineEntryIsPersistentResourceCard(entry) ||
         input.liveSubagentEntryIds.has(entry.id) ||
         input.retainedAssistantReplyEntryIds.has(entry.id)
@@ -1726,6 +1729,8 @@ function workShownAsFinalAnswerOnly(
     (item?.type === "approval_request" &&
       pendingApprovalRequestIds?.has(item.requestId) === true) ||
     work.questionAnswer !== undefined ||
+    (work.structuredPayload?.type === "system_notice" &&
+      work.structuredPayload.botResult === true) ||
     timelineEntryIsCompaction(entry) ||
     timelineEntryStartsResponse(entry) ||
     work.tone === "error" ||

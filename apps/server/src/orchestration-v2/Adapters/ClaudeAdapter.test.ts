@@ -1613,6 +1613,28 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
     ]);
   });
 
+  it.effect("confines the bot startup to local read-only tools", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness({
+        runtimePolicy: {
+          botReview: true,
+          runtimeMode: "approval-required",
+          approvalPolicy: "never",
+          sandboxPolicy: { type: "readOnly", networkAccess: false },
+        },
+      });
+      yield* h.startTurn("Review");
+      const opts = h.claude.latestOptions()!;
+      assert.deepEqual(opts.tools, ["Read", "Glob", "Grep"]);
+      assert.deepEqual(opts.mcpServers, {});
+      assert.equal(opts.permissionMode, "dontAsk");
+      assert.equal(opts.strictMcpConfig, true);
+      assert.deepEqual(opts.allowedTools, []);
+      assert.deepEqual(opts.extraArgs, {});
+      assert.deepEqual(opts.additionalDirectories, []);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("Auto-accept edits asks before a Bash command instead of allowing it", () =>
     Effect.gen(function* () {
       const h = yield* makeClaudeHarness({ runtimePolicy: { runtimeMode: "auto-accept-edits" } });
@@ -7415,6 +7437,34 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
         assert.lengthOf(h.continuationRequests, 2);
         assert.deepInclude(h.publishedRoster()[0], { taskId, kind: "monitor", awaited: true });
       }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("names the run that launched a background command on its wake", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness();
+      const launch = yield* h.startTurn("Run the audit in the background.");
+      yield* h.claude.emitAll([
+        F.assistantToolUse({
+          id: WAKE_TOOL_USE_ID,
+          name: "Bash",
+          input: { command: "python3 audit.py", run_in_background: true },
+        }),
+        wakeTaskStarted,
+        turnOneResult,
+      ]);
+      yield* h.awaitTerminal(1);
+      // A later prompt must not take over the wake of work the first one started.
+      yield* h.startTurn("Unrelated question.", { providerTurnOrdinal: 2 });
+      yield* h.claude.emitAndWait(F.result({ result: "42" }));
+      yield* h.awaitTerminal(2);
+
+      yield* h.claude.emitAndWait(wakeNotification);
+      yield* h.claude.emitAndWait(wakeTurnInit);
+      yield* h.claude.emitAndWait(wakeAssistant);
+      const wake = yield* h.awaitContinuation(1);
+      assert.equal(wake.notification?.source.kind, "command");
+      assert.equal(wake.notification?.sourceRunId, launch.runId);
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect(

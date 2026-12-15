@@ -1,4 +1,5 @@
 import * as Equal from "effect/Equal";
+import { botReplyKey, useBotReplyStore } from "../../botReplyStore";
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
@@ -35,6 +36,7 @@ import {
   type ThreadId,
   ProviderInteractionMode,
   RuntimeMode,
+  BOT_PROJECT_ID,
 } from "@t3tools/contracts";
 import { wasBootstrapThreadDeleted, wasLaunchThreadIdTaken } from "@t3tools/client-runtime/errors";
 import {
@@ -1073,6 +1075,7 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
+    const botChat = activeProject.id === BOT_PROJECT_ID;
     const plainProjectBaseBranch = readWorktreeBaseBranch(activeProject);
     const {
       missingWorktreeBaseBranch,
@@ -1094,7 +1097,8 @@ export function useComposerSend(input: ComposerSendInput) {
       resumeCompactionTokens,
       keepFullHistory,
       phase,
-      dispatchMode,
+      // A bot chat answers an independent message beside the running one, so it queues.
+      dispatchMode: botChat && dispatchMode === "auto" ? "queue" : dispatchMode,
       freshContext: freshArm !== undefined,
     });
     if (missingWorktreeBaseBranch) {
@@ -1171,6 +1175,8 @@ export function useComposerSend(input: ComposerSendInput) {
     );
     const messageIdForSend = newMessageId();
     const messageCreatedAt = new Date().toISOString();
+    const botReplyTarget = botReplyKey(environmentId, threadIdForSend);
+    const pendingBotReply = useBotReplyStore.getState().pending[botReplyTarget] ?? null;
     const outgoingMessageText = formatOutgoingPrompt({
       provider: ctxSelectedProvider,
       model: ctxSelectedModel,
@@ -1673,6 +1679,7 @@ export function useComposerSend(input: ComposerSendInput) {
           message: {
             messageId: messageIdForSend,
             role: "user",
+            ...(pendingBotReply ? { replyTo: pendingBotReply.messageId } : {}),
             attachments: turnAttachmentsResult.value,
             ...withMessageContext({
               text: outgoingMessageText,
@@ -1737,6 +1744,7 @@ export function useComposerSend(input: ComposerSendInput) {
           );
         }
         setKeepFullHistory(routeThreadKey, false);
+        if (pendingBotReply) useBotReplyStore.getState().setPending(botReplyTarget, null);
         if (freshArm !== undefined) disarmFreshSession(routeThreadKey, freshArm);
         clearUsageLimitsFor(routeThreadKey);
         if (turnUsesAttachmentUploads) {

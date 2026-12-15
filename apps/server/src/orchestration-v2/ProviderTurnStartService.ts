@@ -40,6 +40,11 @@ import * as Semaphore from "effect/Semaphore";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as Bots from "../bots/Bots.ts";
+import * as Continuity from "../bots/BotContinuity.ts";
+import * as Replies from "../bots/BotReplies.ts";
+import * as BotBasicMemory from "../bots/BotBasicMemory.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerConfig from "../config.ts";
 import {
   CLAUDE_PROVIDER,
@@ -466,7 +471,11 @@ export const layer: Layer.Layer<
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const profileDelivery = Bots.makeProfileDeliveryCache();
-    const botContext = yield* Bots.makeThreadContext((yield* ServerConfig.ServerConfig).stateDir);
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const botContext = yield* Bots.makeThreadContext(stateDir);
+    const botPlatform = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+    const botSQL = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
+    const botEnvironment = Option.getOrUndefined(yield* Effect.serviceOption(ServerEnvironment));
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const projects = yield* ProjectService.ProjectService;
@@ -1417,7 +1426,31 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const resolvedRuntimePolicy = resolvedPolicy.success;
+      const review = message.createdBy === "system" && message.id.startsWith("bot-start:");
+      const initialIdentity = review ? yield* botContext(projection.thread.id, message.id) : "";
+      if (
+        review &&
+        (!initialIdentity ||
+          !["codex", "claudeAgent"].includes(
+            providerThread.nativeThreadRef?.driver ?? providerThread.driver,
+          ))
+      ) {
+        yield* settleStartFailure({
+          signal: "bot-review-unavailable",
+          title: "Read-only bot review unavailable",
+          error: new Error("Check the profile and select a supported provider."),
+        });
+        return;
+      }
+      const resolvedRuntimePolicy = review
+        ? ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+            ...resolvedPolicy.success,
+            botReview: true,
+            runtimeMode: "approval-required",
+            approvalPolicy: "never",
+            sandboxPolicy: { type: "readOnly", networkAccess: false },
+          })
+        : resolvedPolicy.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
@@ -2742,7 +2775,88 @@ export const layer: Layer.Layer<
       const identity =
         slashCommand || goalCommand || (manualResume && unsentResumeMessage === undefined)
           ? ""
-          : yield* botContext(projection.thread.id);
+          : review
+            ? initialIdentity
+            : yield* botContext(projection.thread.id);
+      // Bind the human request before a provider can call a routing tool.
+      // Topic context changes independently of profile delivery and native compaction.
+      const botTopic =
+        identity && !review && !isCompactionCommandMessage(message)
+          ? yield* Continuity.prepare(stateDir, {
+              thread: projection.thread,
+              runs: projection.runs,
+              message,
+              boundary: contextBoundary,
+              sql: botSQL,
+              environmentId: botEnvironment ? yield* botEnvironment.getEnvironmentId : undefined,
+              read: (ids) =>
+                projectionStore
+                  .getThreadRecords(threadId, ["messages"], { messageIds: ids })
+                  .pipe(Effect.map((p) => p.messages)),
+            }).pipe(Effect.provideContext(botPlatform))
+          : "";
+      const replyNote =
+        review || isCompactionCommandMessage(message)
+          ? ""
+          : yield* Replies.replyContext({
+              threadId: projection.thread.id,
+              message,
+              runOrdinal: run.ordinal,
+              bot: identity !== "",
+              read: {
+                messages: (ids) =>
+                  projectionStore
+                    .getThreadRecords(threadId, ["messages"], { messageIds: ids })
+                    .pipe(Effect.map((p) => p.messages)),
+                runs: (ids) =>
+                  projectionStore
+                    .getThreadRecords(threadId, ["runs"], { runIds: ids })
+                    .pipe(Effect.map((p) => p.runs)),
+              },
+            });
+      const parallelNote =
+        identity && !review && !isCompactionCommandMessage(message) && message.createdBy === "user"
+          ? yield* Replies.parallelDigest({
+              threadId: projection.thread.id,
+              runs: projection.runs,
+              runOrdinal: run.ordinal,
+              answers: (runIds) =>
+                projectionStore
+                  .getThreadRecords(threadId, ["turnItems"], {
+                    turnItemRunIds: runIds,
+                    turnItemTypes: ["system_notice"],
+                  })
+                  .pipe(
+                    Effect.map((p) =>
+                      p.turnItems.flatMap((item) =>
+                        item.type === "system_notice" && item.botResult && item.replyTo
+                          ? [{ replyTo: item.replyTo, text: item.message }]
+                          : [],
+                      ),
+                    ),
+                  ),
+              messages: (ids) =>
+                projectionStore
+                  .getThreadRecords(threadId, ["messages"], { messageIds: ids })
+                  .pipe(Effect.map((p) => p.messages)),
+            })
+          : "";
+      // Recall what this bot learned before, even in a new session after a restart.
+      // Only on the person's own turns; an off or paused memory returns nothing.
+      const memoryNote =
+        identity &&
+        !review &&
+        botEnvironment &&
+        !isCompactionCommandMessage(message) &&
+        message.createdBy === "user"
+          ? yield* BotBasicMemory.recall(
+              stateDir,
+              yield* botEnvironment.getEnvironmentId,
+              projection.thread.id,
+              message.text,
+            ).pipe(Effect.provideContext(botPlatform))
+          : "";
+      const turnNote = [botTopic, memoryNote, parallelNote, replyNote].filter(Boolean).join("\n");
       // A profile belongs to the native conversation until a compaction or rewind.
       // Fetch only completed compaction markers, and only for dedicated bots.
       const botProfile =
@@ -2827,7 +2941,7 @@ export const layer: Layer.Layer<
         status: "running",
         startedAt: now,
         startedModes: {
-          runtimeMode: projection.thread.runtimeMode,
+          runtimeMode: review ? resolvedRuntimePolicy.runtimeMode : projection.thread.runtimeMode,
           interactionMode: projection.thread.interactionMode,
         },
       };
@@ -3083,7 +3197,13 @@ export const layer: Layer.Layer<
           const botPrefix = compact
             ? ""
             : (botProfile?.prefixFor(targetThread.nativeThreadRef?.nativeId) ?? "");
-          const text = botPrefix === "" ? prompt : botPrefix + "\n\n" + prompt;
+          const profilePrompt = botPrefix === "" ? prompt : botPrefix + "\n\n" + prompt;
+          const text =
+            !compact &&
+            turnNote &&
+            profilePrompt.length + turnNote.length + 2 <= PROVIDER_SEND_TURN_MAX_INPUT_CHARS
+              ? [botPrefix, turnNote, prompt].filter(Boolean).join("\n\n")
+              : profilePrompt;
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??

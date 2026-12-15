@@ -55,6 +55,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { BotBackground } from "../bots/BotBackground.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
@@ -294,6 +295,7 @@ interface WebhookDeliveryRow {
 export class ScheduledTaskService extends Context.Service<
   ScheduledTaskService,
   {
+    readonly background?: BotBackground["Service"];
     readonly list: () => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
     readonly find: (id: ScheduledTaskId) => Effect.Effect<ScheduledTask | null, ScheduledTaskError>;
     /** Like `find`, but waits out a run in progress so `nextRunAt` reflects its completion. */
@@ -537,6 +539,7 @@ export const layer = Layer.effect(
     const random = yield* SecureRandom.SecureRandom;
     const digest = yield* Digest.Digest;
     const mac = yield* Mac.Mac;
+    const background = Option.getOrUndefined(yield* Effect.serviceOption(BotBackground));
     const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const serviceScope = yield* Effect.scope;
@@ -1382,6 +1385,19 @@ export const layer = Layer.effect(
           trigger === "scheduled" && active.schedule.type !== "once" && active.threadId !== null;
         if (checksQueuedRun && active.threadId !== null) {
           const threadId = ThreadId.make(active.threadId);
+          if (
+            background &&
+            (yield* background
+              .busy(active.id)
+              .pipe(
+                Effect.mapError((cause) =>
+                  taskError("Could not check the running routine.", { taskId: active.id, cause }),
+                ),
+              ))
+          ) {
+            yield* rescheduleMissedRun(active, startedAt, "previous bot occurrence still running");
+            return { task: active, threadId: null, dispatchFailed: false };
+          }
           // A promoted message has left the queue. Check delivery first so a declined steer
           // that moves back to the queue is covered by the lookup below.
           if (
@@ -1586,12 +1602,20 @@ export const layer = Layer.effect(
             : yield* Effect.exit(
                 // The stored selection only seeds fresh threads. A bound run
                 // follows the thread's current provider, so it passes none.
-                sendBound(boundThreadId, active.projectId, 2).pipe(
-                  Effect.map((sent) => ({
-                    threadId: boundThreadId,
-                    queued: sent.delivery === "queued",
-                  })),
-                ),
+                Effect.gen(function* () {
+                  if (background && trigger === "scheduled") {
+                    const detached = yield* background.routine(
+                      boundThreadId,
+                      active,
+                      messageId,
+                      commandId,
+                      prompt,
+                    );
+                    if (detached) return detached;
+                  }
+                  const sent = yield* sendBound(boundThreadId, active.projectId, 2);
+                  return { threadId: boundThreadId, queued: sent.delivery === "queued" };
+                }),
               );
 
         const runSucceeded = result._tag === "Success";
@@ -3224,6 +3248,7 @@ export const layer = Layer.effect(
     yield* scheduler.register("webhook-coalescing", dispatchPending());
 
     return ScheduledTaskService.of({
+      ...(background ? { background } : {}),
       list,
       find: findTask,
       findSettled,

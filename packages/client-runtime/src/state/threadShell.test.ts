@@ -973,19 +973,24 @@ describe("v2 thread shell lists", () => {
       expect(harness.registry.get(quietAtom)).toBe(first);
       expect(harness.registry.get(harness.threads.threadShellAtom(ref))?.itemCount).toBe(4);
 
-      setThread({ ...running, updatedAt: at(2), itemCount: 5, title: "Renamed" }, 3);
+      // A result on an older turn must reach a quiet bot row even while the current run streams.
+      const withResult = { ...running, updatedAt: at(2), latestBotResultAt: at(2) };
+      setThread(withResult, 3);
+      expect(harness.registry.get(quietAtom)?.latestBotResultAt).toBe(DateTime.formatIso(at(2)));
+
+      setThread({ ...withResult, itemCount: 5, title: "Renamed" }, 4);
       const renamed = harness.registry.get(quietAtom);
       expect(renamed?.title).toBe("Renamed");
 
       const stopped: OrchestrationV2ThreadShell = {
-        ...running,
+        ...withResult,
         activeRunId: null,
         status: "completed",
       };
-      setThread({ ...stopped, title: "Renamed", updatedAt: at(3) }, 4);
+      setThread({ ...stopped, title: "Renamed", updatedAt: at(3) }, 5);
       const completed = harness.registry.get(quietAtom);
       expect(completed).not.toBe(renamed);
-      setThread({ ...stopped, title: "Renamed", updatedAt: at(4) }, 5);
+      setThread({ ...stopped, title: "Renamed", updatedAt: at(4) }, 6);
       expect(harness.registry.get(quietAtom)?.updatedAt).toBe(DateTime.formatIso(at(4)));
       expect(harness.registry.get(quietAtom)).not.toBe(completed);
     } finally {

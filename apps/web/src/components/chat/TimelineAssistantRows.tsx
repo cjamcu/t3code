@@ -25,6 +25,7 @@ import { MessageCopyButton } from "./MessageCopyButton";
 import { AssistantCitationSource } from "./AssistantCitationSource";
 import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
+import { BotReplyButton, BotReplyCard, useBotReplyHighlight } from "./BotReplyCard";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import { readThreadTurnItems } from "../../state/entities";
 import { useV2ItemSupport } from "../../state/v2ItemSupport";
@@ -46,11 +47,20 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     !row.message.streaming && !row.suppressEmptyResponse && text.trim().length === 0
       ? gt`(empty response)`
       : text;
+  const replyTo = ctx.botReplies?.index.replyOf.get(row.id);
+  const highlighted = useBotReplyHighlight(row.message.id);
 
   return (
     <>
-      <div className="relative min-w-0 px-1 py-0.5">
+      <div
+        className={cn(
+          "relative min-w-0 rounded-lg px-1 py-0.5",
+          highlighted && "ring-2 ring-primary/50",
+        )}
+        data-bot-reply-target={row.message.id}
+      >
         <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
+        {replyTo ? <BotReplyCard messageId={replyTo} className="mb-1" /> : null}
         <div
           data-thread-find-text="true"
           ref={readAloudHighlightRoot(readAloudId)}
@@ -261,7 +271,11 @@ function AssistantMessageMeta({
         <AssistantForkButton projectedItem={projectedItem} />
       ) : null}
       {!message.streaming && projectedItem ? (
-        <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+        ctx.botReplies ? (
+          <BotReplyButton messageId={message.id} author="assistant" text={message.text} />
+        ) : (
+          <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+        )
       ) : null}
       {!copyStreaming && message.text?.trim() && (
         <ReadAloudButton id={`${ctx.routeThreadKey}:${message.id}`} text={message.text} />

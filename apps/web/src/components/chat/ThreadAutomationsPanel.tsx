@@ -159,29 +159,31 @@ export function ThreadAutomationsPanel(props: {
       title={props.botName ? gt`Routines` : gt`Automations`}
       data-thread-automations-panel
       actions={
-        <SharedTooltipTrigger
-          render={
-            <ThreadDetailsControl
-              size="icon-xs"
-              variant="ghost"
-              part="icon"
-              aria-label={gt`Manage scheduled tasks`}
-              onClick={() =>
-                void navigate({
-                  to: "/settings/scheduled-tasks",
-                  search: { environmentId: props.environmentId },
-                })
-              }
-            >
-              <Settings2Icon className="size-3.5" />
-            </ThreadDetailsControl>
-          }
-          label={
-            <>
-              <T>Manage scheduled tasks</T>
-            </>
-          }
-        />
+        props.botName ? undefined : (
+          <SharedTooltipTrigger
+            render={
+              <ThreadDetailsControl
+                size="icon-xs"
+                variant="ghost"
+                part="icon"
+                aria-label={gt`Manage scheduled tasks`}
+                onClick={() =>
+                  void navigate({
+                    to: "/settings/scheduled-tasks",
+                    search: { environmentId: props.environmentId },
+                  })
+                }
+              >
+                <Settings2Icon className="size-3.5" />
+              </ThreadDetailsControl>
+            }
+            label={
+              <>
+                <T>Manage scheduled tasks</T>
+              </>
+            }
+          />
+        )
       }
     >
       {props.botName && tasksQuery.error === null && !boundTasks.length ? (
@@ -191,27 +193,33 @@ export function ThreadAutomationsPanel(props: {
             : gt`Loading…`}
         </p>
       ) : null}
-      <ul className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0">
+      <ul
+        className={cn(
+          "m-0 list-none p-0",
+          props.botName ? "divide-y divide-border/50" : "max-h-[13.5rem] overflow-y-auto",
+        )}
+      >
         {boundTasks.map((task) => (
           <li
             key={task.id}
             className={cn(
-              "group flex items-center rounded-lg py-1.5",
-              props.botName &&
-                "flex-wrap gap-y-1 [&>div]:basis-[calc(100%-2rem)] [&>button:first-of-type]:ms-auto",
+              "flex items-center",
               THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+              props.botName ? "py-2.5" : "group rounded-lg py-1.5",
             )}
           >
-            <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
-              <CalendarClockIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} />
-              <span
-                className={cn(
-                  "absolute -right-1 -top-1 size-1.5 rounded-full",
-                  STATUS_DOT_CLASS[reportedScheduledRunStatus(task)],
-                )}
-                aria-hidden
-              />
-            </span>
+            {!props.botName && (
+              <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                <CalendarClockIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+                <span
+                  className={cn(
+                    "absolute -right-1 -top-1 size-1.5 rounded-full",
+                    STATUS_DOT_CLASS[reportedScheduledRunStatus(task)],
+                  )}
+                  aria-hidden
+                />
+              </span>
+            )}
             <SharedTooltipTrigger
               render={<div className="min-w-0 flex-1" />}
               label={
@@ -227,45 +235,61 @@ export function ThreadAutomationsPanel(props: {
               side="left"
             >
               <span
-                className="block truncate text-sm font-medium text-foreground/80"
+                className={cn(
+                  "text-sm font-medium",
+                  props.botName
+                    ? "line-clamp-2 leading-snug wrap-anywhere"
+                    : "block truncate text-foreground/80",
+                )}
                 dir={textDirection(task.title)}
               >
                 {task.title}
               </span>
               <p
                 className={cn(
-                  "text-2xs text-muted-foreground",
-                  props.botName ? "wrap-anywhere" : "truncate",
+                  "text-muted-foreground",
+                  props.botName ? "mt-0.5 text-xs wrap-anywhere" : "truncate text-2xs",
                 )}
               >
-                {taskScheduleLine(task, timestampFormat, tasksQuery.data?.timeZone, m)}
+                {props.botName
+                  ? (task.blockedByPolicy ??
+                    scheduleLabel(
+                      task.schedule,
+                      timestampFormat,
+                      tasksQuery.data?.timeZone,
+                      task.nextRunAt,
+                      m,
+                    ))
+                  : taskScheduleLine(task, timestampFormat, tasksQuery.data?.timeZone, m)}
               </p>
             </SharedTooltipTrigger>
-            <SharedTooltipTrigger
-              render={
-                <ThreadDetailsControl
-                  size="icon-xs"
-                  variant="ghost"
-                  part="icon"
-                  aria-label={gt`Edit ${{ title: task.title }}`}
-                  onClick={() =>
-                    void navigate({
-                      to: "/settings/scheduled-tasks",
-                      search: { environmentId: props.environmentId, taskId: task.id },
-                    })
-                  }
-                >
-                  <PencilIcon className="size-3.5" />
-                </ThreadDetailsControl>
-              }
-              label={
-                <>
-                  <T>Edit automation</T>
-                </>
-              }
-            />
+            {!props.botName && (
+              <SharedTooltipTrigger
+                render={
+                  <ThreadDetailsControl
+                    size="icon-xs"
+                    variant="ghost"
+                    part="icon"
+                    aria-label={gt`Edit ${{ title: task.title }}`}
+                    onClick={() =>
+                      void navigate({
+                        to: "/settings/scheduled-tasks",
+                        search: { environmentId: props.environmentId, taskId: task.id },
+                      })
+                    }
+                  >
+                    <PencilIcon className="size-3.5" />
+                  </ThreadDetailsControl>
+                }
+                label={
+                  <>
+                    <T>Edit automation</T>
+                  </>
+                }
+              />
+            )}
             {/* Webhook tasks need a request from their URL. */}
-            {task.schedule.type === "webhook" ? null : (
+            {props.botName || task.schedule.type === "webhook" ? null : (
               <SharedTooltipTrigger
                 render={
                   <ThreadDetailsControl
