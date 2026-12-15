@@ -213,7 +213,8 @@ export class ExecutorGmail {
       if (
         typeof historyId !== "string" ||
         !/^\d{1,32}$/.test(historyId) ||
-        (pageToken !== undefined && (typeof pageToken !== "string" || pageToken.length > 2048)) ||
+        (pageToken !== undefined &&
+          (typeof pageToken !== "string" || !pageToken || pageToken.length > 2048)) ||
         !Array.isArray(events) ||
         (!cursor && events.length)
       )
@@ -228,7 +229,9 @@ export class ExecutorGmail {
           }),
         catch: () => fail("format"),
       });
-      return { events: batch, cursor: encode({ historyId, pageToken }) };
+      const next = encode({ historyId, pageToken });
+      if (pageToken && next === cursor) return yield* fail("format");
+      return { events: batch, cursor: next, more: Boolean(pageToken) };
     },
   );
 }

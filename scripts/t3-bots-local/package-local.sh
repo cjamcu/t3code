@@ -4,6 +4,11 @@ umask 077
 cd "$HOME/Develop/t3code"
 base="$HOME/.t3-bots-dev"
 target="$HOME/Applications/T3 Bots.app"
+identity="$(cat "$base/signing-identity")"
+if [[ ! "$identity" =~ ^[A-Fa-f0-9]{40}$ ]] || ! security find-identity -v -p codesigning | awk -v fp="$identity" '$2==fp { found=1 } END{exit !found}'; then
+  echo "Falta la identidad local de T3 Bots. Revisa $base/signing-identity." >&2
+  exit 1
+fi
 work="$(mktemp -d "$base/build-app-XXXXXX")"
 bundle="$work/T3 Bots.app"
 cp -cR apps/desktop/node_modules/electron/dist/Electron.app "$bundle"
@@ -46,8 +51,14 @@ assert s.count('role: "about",')==1
 s=s.replace('role: "about",','label: "Vincular dispositivo…", click: () => globalThis.pairT3Bots() }, {role: "about",')
 m.write_text(s)
 PY
-codesign --force --deep --sign - --timestamp=none "$bundle"
+codesign --force --deep --sign "$identity" --timestamp=none "$bundle"
 codesign --verify --deep --strict "$bundle"
+# An update must still satisfy the signing requirement of the installed app.
+if ! codesign -dv --verbose=4 "$target" 2>&1 | grep '^Signature=adhoc$' >/dev/null; then
+  previous="$(codesign -dr - "$target" 2>&1 | sed -n 's/^designated => //p')"
+  test -n "$previous"
+  codesign --verify --strict -R="$previous" "$bundle"
+fi
 tools="$PWD/scripts/t3-bots-local"
 cp "$tools/reopen.py" "$tools/install.command" "$work/"
 chmod 700 "$work/install.command"

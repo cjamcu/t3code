@@ -432,6 +432,8 @@ const cleanupFixture = (
           ),
         getThreadShell: (threadId: ThreadId) =>
           Effect.sync(() => threads.find((thread) => thread.id === threadId) ?? null),
+        findThread: (threadId: ThreadId) =>
+          Effect.sync(() => threads.find((thread) => thread.id === threadId) ?? null),
       } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         getShellSnapshot: (input?: { threadIds?: ReadonlyArray<ThreadId> }) =>
@@ -531,8 +533,9 @@ const cleanupFixture = (
         isQueued: () => false,
         track: () => (effect) => effect,
         unstarted: [],
-        enqueue: () => Effect.void,
+        enqueue: () => Effect.succeed(false),
         settle: () => Effect.void,
+        isPersisted: () => Effect.succeed(false),
       }),
       Effect.provideService(ServerActivation, Deferred.await(activated)),
       Effect.provideService(TaskFolders.TaskFolders, {

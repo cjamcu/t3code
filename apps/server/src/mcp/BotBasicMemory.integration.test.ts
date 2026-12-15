@@ -24,7 +24,7 @@ import * as Bots from "../bots/Bots.ts";
 import * as ServerConfig from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { toolRegistrationServices } from "./McpRegistration.testkit.ts";
+import { toolRegistrationServices } from "../mcp/McpRegistration.testkit.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as Registry from "./McpSessionRegistry.ts";
 import {

@@ -239,36 +239,52 @@ export function makeWorker(
                       }).pipe(Effect.mapError(() => FeedFailure.ofMessage("permission")));
                   }
                 }
-                const ignored: string[] = [];
+                const processed: string[] = [];
+                const candidates = allowed.map((m) => m.watch);
                 for (const event of batch.events) {
                   if (!unseen.delete(event.id)) continue;
-                  const winner =
-                    checkpoint && !isolated
-                      ? route(
-                          allowed.map((m) => m.watch),
-                          event,
-                        )
-                      : undefined;
-                  if (!winner) {
-                    ignored.push(event.id);
-                    continue;
-                  }
-                  const current = yield* authorize(winner);
-                  if (typeof current === "string" || current.binding !== binding)
-                    return yield* FeedFailure.ofMessage("permission");
-                  const outcome = yield* store.receive(winner, scope, event.id, event.reference);
-                  if (outcome.status === "sending") {
-                    const sent = yield* deliver(current.projectId, outcome);
-                    yield* store.finish(outcome, sent);
+                  processed.push(event.id);
+                  if (!checkpoint || isolated) continue;
+                  // A Gmail account can serve several independent subscribers. Claim each
+                  // delivery transactionally, then seal the feed receipt after all claims.
+                  // Legacy receipts remain valid when upgrading an existing mailbox.
+                  const gmail = source instanceof ExecutorGmail;
+                  const recipients = gmail
+                    ? candidates.filter((watch) => route([watch], event))
+                    : [route(candidates, event)];
+                  for (const recipient of recipients) {
+                    if (!recipient) continue;
+                    const current = yield* authorize(recipient);
+                    if (
+                      typeof current === "string" ||
+                      current.binding !== binding ||
+                      current.revision !== live.revision ||
+                      current.partition !== entries[0]!.access.partition
+                    )
+                      return yield* FeedFailure.ofMessage("permission");
+                    const receipt = gmail ? digest(encode([scope, recipient.threadId])) : scope;
+                    const outcome = yield* store.receive(
+                      recipient,
+                      receipt,
+                      event.id,
+                      event.reference,
+                    );
+                    if (outcome.status === "sending") {
+                      const sent = yield* deliver(current.projectId, outcome);
+                      yield* store.finish(outcome, sent);
+                    }
                   }
                 }
-                if (ignored.length) yield* watches.skip(scope, ignored);
+                if (processed.length) yield* watches.skip(scope, processed);
                 if (!checkpoint || checkpoint.cursor !== batch.cursor)
                   yield* watches.advance(scope, batch.cursor);
                 if (source.client.failure)
                   return yield* FeedFailure.ofMessage(source.client.failure);
-                if (!source.subscribed) yield* watches.markPoll(scope, now);
-                live.lastRead = now;
+                // One page per worker tick bounds latency for other accounts. Persist
+                // the cursor before continuing and start the interval only on the last page.
+                const more = "more" in batch && batch.more;
+                if (!source.subscribed && !more) yield* watches.markPoll(scope, now);
+                live.lastRead = more ? -Infinity : now;
               }
               for (const { watch } of members) {
                 const status = source.subscribed

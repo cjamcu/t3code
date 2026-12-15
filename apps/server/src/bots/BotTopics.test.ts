@@ -930,11 +930,9 @@ const providerServices = Layer.mergeAll(
     },
   }),
   FetchHttpClient.layer,
-  Layer.succeed(SecretResolver.SecretResolver, {
-    read: () => Effect.die("a synthetic text bot must not read credentials"),
-    invalidate: () => Effect.void,
-    label: () => Effect.succeed("fixture"),
-  }),
+  SecretResolver.layer({ drivers: [], secretProviders: Effect.succeed({}) }).pipe(
+    Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+  ),
 );
 const answerBody = (content: string) => Response.json({ choices: [{ message: { content } }] });
 const providerRequest = (init?: RequestInit) => {

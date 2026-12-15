@@ -16,6 +16,7 @@ import {
   reconcileV2PreviewMigration,
 } from "./reconcileV2PreviewMigration.ts";
 
+import ensureBotBackground from "./BotBackgroundSchema.ts";
 import Migration0001 from "./Migrations/001_OrchestrationEvents.ts";
 import Migration0002 from "./Migrations/002_OrchestrationCommandReceipts.ts";
 import Migration0003 from "./Migrations/003_CheckpointDiffBlobs.ts";
@@ -162,7 +163,9 @@ import Migration0143 from "./Migrations/143_IssueThreadIndex.ts";
 import Migration0144 from "./Migrations/144_ScheduledTaskSendMode.ts";
 import Migration0145 from "./Migrations/145_SubagentResultTransferIndex.ts";
 import Migration0146 from "./Migrations/146_EffectOutboxPruneIndex.ts";
-import Migration0147 from "./Migrations/147_BotBackground.ts";
+import Migration0147 from "./Migrations/147_WorkflowStepThreadIndex.ts";
+import Migration0148 from "./Migrations/148_HomeWidgets.ts";
+import Migration0149 from "./Migrations/149_HomeWidgetInlineWorkOutput.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -312,7 +315,9 @@ const migrationEntries = [
   [144, "ScheduledTaskSendMode", Migration0144],
   [145, "SubagentResultTransferIndex", Migration0145],
   [146, "EffectOutboxPruneIndex", Migration0146],
-  [147, "BotBackground", Migration0147],
+  [147, "WorkflowStepThreadIndex", Migration0147],
+  [148, "HomeWidgets", Migration0148],
+  [149, "HomeWidgetInlineWorkOutput", Migration0149],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
@@ -320,7 +325,7 @@ export const migrationManifest = migrationEntries.map(([id, name]) => [id, name]
 // Each of these scans or rewrites every turn item, event, or message: 139 took 38s on a 10 GB
 // database while the rest took milliseconds. Startup screens warn before these, so tag new ones.
 const LONG_MIGRATION_IDS: ReadonlySet<number> = new Set([
-  60, 62, 64, 66, 68, 69, 72, 73, 81, 82, 85, 86, 88, 92, 94, 95, 99, 130, 133, 134, 139,
+  60, 62, 64, 66, 68, 69, 72, 73, 81, 82, 85, 86, 88, 92, 94, 95, 99, 130, 133, 134, 139, 149,
 ]);
 
 const makeMigrationLoader = (throughId?: number) =>
@@ -380,11 +385,14 @@ export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId
   const tables = yield* sql`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
   `;
-  if (tables.length === 0) return { latest: 0, preview: false };
+  if (tables.length === 0) return { latest: 0, preview: false, legacyBots: false };
   const recorded = yield* sql<MigrationRow>`
     SELECT migration_id AS id, name FROM effect_sql_migrations ORDER BY migration_id
   `;
-  const result = checkMigrationHistory(recorded, throughId);
+  // Early T3 Bots builds used 147 before upstream assigned the same ID.
+  // The preflight is read-only. Only the writer reconciles that exact legacy tail.
+  const legacyBots = recorded.at(-1)?.id === 147 && recorded.at(-1)?.name === "BotBackground";
+  const result = checkMigrationHistory(legacyBots ? recorded.slice(0, -1) : recorded, throughId);
   if (result.reason !== undefined) {
     return yield* new Migrator.MigrationError({ kind: "BadState", message: result.reason });
   }
@@ -397,7 +405,7 @@ export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId
       "Database migration history diverges from this build; recorded migration ids are skipped, not reconciled by name.",
     ).pipe(Effect.annotateLogs({ divergent }));
   }
-  return { latest: result.latest, preview: result.preview };
+  return { latest: result.latest, preview: result.preview, legacyBots };
 });
 
 export const isDatabaseBusy = (cause: unknown) =>
@@ -406,10 +414,20 @@ export const isDatabaseBusy = (cause: unknown) =>
 // Closing a writer can checkpoint a WAL left by a crashed server, even without a single write.
 export const checkDatabaseFile = Effect.fn("checkDatabaseFile")(function* (
   filename: string,
-  options?: { readonly writerWorker: boolean },
+  options?: {
+    readonly writerWorker?: boolean;
+    readonly sqliteClientLayer?: typeof NodeSqliteClient.layer;
+  },
 ) {
+  const clientLayer = options?.sqliteClientLayer ?? NodeSqliteClient.layer;
   yield* checkMigrations().pipe(
-    Effect.provide(NodeSqliteClient.layer({ ...options, filename, readonly: true })),
+    Effect.provide(
+      clientLayer({
+        ...(options?.writerWorker === undefined ? {} : { writerWorker: options.writerWorker }),
+        filename,
+        readonly: true,
+      }),
+    ),
   );
 });
 
@@ -423,7 +441,16 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   toMigrationInclusive,
 }: RunMigrationsOptions = {}) {
   const progress = yield* Effect.serviceOption(DatabaseMigrationProgress.DatabaseMigrationProgress);
-  const { latest: latestRecordedId, preview } = yield* checkMigrations(toMigrationInclusive);
+  const {
+    latest: latestRecordedId,
+    preview,
+    legacyBots,
+  } = yield* checkMigrations(toMigrationInclusive);
+  if (legacyBots) {
+    const sql = yield* SqlClient.SqlClient;
+    // Keep the table and all deliveries. The normal migrator now runs the upstream index.
+    yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id=147 AND name='BotBackground'`;
+  }
   // The desktop waits past its readiness budget until the finished line follows this one.
   if (preview || latestRecordedId < (toMigrationInclusive ?? BUILD_MIGRATION_HEAD)) {
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
@@ -464,5 +491,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
     ? Effect.logDebug("Database schema is current")
     : Effect.log(DATABASE_MIGRATIONS_FINISHED_MESSAGE).pipe(Effect.annotateLogs({ migrations }));
 
+  // Fork-specific tables do not consume upstream migration IDs.
+  if (toMigrationInclusive === undefined || toMigrationInclusive >= 147) yield* ensureBotBackground;
   return executedMigrations;
 });

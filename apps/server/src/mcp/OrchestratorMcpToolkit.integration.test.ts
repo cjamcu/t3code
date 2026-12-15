@@ -1,3 +1,9 @@
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as NodeURL from "node:url";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -23,7 +29,6 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -34,12 +39,10 @@ import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/Cod
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
-import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import {
@@ -47,10 +50,6 @@ import {
   materializeReplayTranscriptWorkspace,
 } from "@t3tools/provider-testing/replayTranscript";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
-import * as ProjectService from "../project/ProjectService.ts";
-import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
-import * as SecretRequests from "../secrets/SecretRequests.ts";
-import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as BotBasicMemory from "../bots/BotBasicMemory.ts";
 import * as Bots from "../bots/Bots.ts";
@@ -59,14 +58,12 @@ import * as BotPanel from "../bots/BotPanel.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import * as PeerForwarding from "../peer/PeerForwarding.ts";
-import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 
 const layerOrchestratorToolkit = Layer.merge(
   McpHttpServer.layerOrchestratorToolkit,
   McpHttpServer.layerBotToolkit,
-).pipe(Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})));
+);
 
 /** A task delegated here always has a local child thread. */
 const localChild = (childThreadId: ThreadId | null): ThreadId => {
@@ -185,44 +182,6 @@ const client = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
-const layerMemorySecretStore = Layer.sync(ServerSecretStore.ServerSecretStore, () => {
-  const stored = new Map<string, Uint8Array>();
-  return ServerSecretStore.ServerSecretStore.of({
-    get: (name) => Effect.succeed(Option.fromNullishOr(stored.get(name))),
-    set: (name, value) => Effect.sync(() => void stored.set(name, value)),
-    create: (name, value) => Effect.sync(() => void stored.set(name, value)),
-    getOrCreateRandom: (name, bytes) =>
-      Effect.sync(() => {
-        const existing = stored.get(name);
-        if (existing) return existing;
-        const value = new Uint8Array(bytes).fill(7);
-        stored.set(name, value);
-        return value;
-      }),
-    remove: (name) => Effect.sync(() => void stored.delete(name)),
-  });
-});
-
-const layerUnusedScheduledTaskStub = Layer.succeed(
-  ScheduledTaskService.ScheduledTaskService,
-  ScheduledTaskService.ScheduledTaskService.of({
-    list: () => Effect.succeed({ tasks: [] }),
-    find: () => Effect.succeed(null),
-    findSettled: () => Effect.succeed(null),
-    subscribeList: () => Stream.succeed({ tasks: [] }),
-    upsert: () => Effect.die("ScheduledTaskService.upsert is unused in this test"),
-    setEnabled: () => Effect.die("ScheduledTaskService.setEnabled is unused in this test"),
-    delete: () => Effect.die("ScheduledTaskService.delete is unused in this test"),
-    deleteForThread: () => Effect.die("unused in this test"),
-    moveThreadTasks: () => Effect.die("unused in this test"),
-    runNow: () => Effect.die("ScheduledTaskService.runNow is unused in this test"),
-    rotateWebhookToken: () => Effect.die("unused in this test"),
-    listWebhookDeliveries: () => Effect.die("unused in this test"),
-    getWebhookDelivery: () => Effect.die("unused in this test"),
-    triggerWebhook: () => Effect.die("unused in this test"),
-  }),
-);
-
 describe("orchestrator MCP toolkit", () => {
   it.live.each([
     { label: "bot", result: queuedFollowupResult, latestSummary: queuedFollowupResult },
@@ -235,10 +194,23 @@ describe("orchestrator MCP toolkit", () => {
       const transcript = yield* CodexOrchestratorReplayHarness.decodeTranscript(
         materializeReplayTranscriptWorkspace(rawTranscript, cwd),
       );
-      const serverConfigLayer = Layer.effect(
-        ServerConfig.ServerConfig,
-        ProviderReplayHarness.makeReplayServerConfig("mcp-tools").pipe(Effect.orDie),
-      ).pipe(Layer.provide(NodeServices.layer));
+      const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
+      const layerConfig = ServerConfig.layerTest(process.cwd(), {
+        prefix: "t3-orchestrator-mcp-toolkit-",
+      }).pipe(Layer.provide(NodeServices.layer));
+      const layerSettings = ServerSettings.layerTest();
+      const environmentId = EnvironmentId.make("environment:mcp-replay");
+      const layerEnvironment = Layer.succeed(
+        ServerEnvironment.ServerEnvironment,
+        ServerEnvironment.ServerEnvironment.of({
+          getEnvironmentId: Effect.succeed(environmentId),
+          getDescriptor: Effect.succeed(descriptorOf(environmentId, "MCP Replay")),
+        }),
+      );
+      const layerSecrets = ServerSecretStore.layer.pipe(
+        Layer.provideMerge(layerConfig),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
       const layerOrchestrator = ProviderReplayHarness.layerProviderReplay(
         {
           name: "delegated-task-status/codex",
@@ -249,7 +221,7 @@ describe("orchestrator MCP toolkit", () => {
         CodexOrchestratorReplayHarness,
         // The transcript ends before the parent's wake, so wakes are dropped.
         {
-          serverConfigLayer,
+          databaseLayer: layerDatabase,
           continuationRequests: Layer.succeed(
             ProviderContinuationRequests.ProviderContinuationRequests,
             { offer: () => Effect.void, take: Effect.never },
@@ -261,44 +233,48 @@ describe("orchestrator MCP toolkit", () => {
         readonly threadId: ThreadId;
         readonly fields: ReadonlyArray<string>;
       }> = [];
-      // The parent replay has no frames for a new bot provider. Exercise the
-      // undelivered path at the transport boundary. ThreadLaunchService tests real dispatch.
       const starts: ThreadManagementService.ThreadManagementSendInput[] = [];
-      const layerOrchestration = Layer.merge(
-        layerOrchestrator,
-        Layer.effect(
-          ThreadManagementService.ThreadManagementService,
-          Effect.gen(function* () {
-            const service = yield* ThreadManagementService.ThreadManagementService;
-            return ThreadManagementService.ThreadManagementService.of({
-              ...service,
-              sendToThread: (input) => {
-                if (!input.messageId.startsWith("bot-start:")) return service.sendToThread(input);
-                starts.push(input);
-                return Effect.fail(
-                  new ThreadManagementService.ThreadManagementNoSteerableRunError({
-                    threadId: input.threadId,
-                    mode: "steer",
-                  }),
-                );
-              },
-              getThreadRecords: (threadId, fields, filter) =>
-                Effect.sync(() => threadRecordReads.push({ threadId, fields })).pipe(
-                  Effect.andThen(service.getThreadRecords(threadId, fields, filter)),
-                ),
-            });
-          }),
-        ).pipe(
-          Layer.provide(
-            ThreadManagementService.layer.pipe(
-              Layer.provide(layerOrchestrator),
-              Layer.provide(ServerSettings.layerTest()),
-              Layer.provide(
-                CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+      const layerThreads = Layer.effect(
+        ThreadManagementService.ThreadManagementService,
+        Effect.map(ThreadManagementService.ThreadManagementService, (service) =>
+          ThreadManagementService.ThreadManagementService.of({
+            ...service,
+            sendToThread: (input) => {
+              if (!input.messageId.startsWith("bot-start:")) return service.sendToThread(input);
+              starts.push(input);
+              return Effect.fail(
+                new ThreadManagementService.ThreadManagementNoSteerableRunError({
+                  threadId: input.threadId,
+                  mode: "steer",
+                }),
+              );
+            },
+            getThreadRecords: (threadId, fields, filter) =>
+              Effect.sync(() => threadRecordReads.push({ threadId, fields })).pipe(
+                Effect.andThen(service.getThreadRecords(threadId, fields, filter)),
               ),
-            ),
-          ),
+          }),
         ),
+      ).pipe(
+        Layer.provide(ThreadManagementService.layer),
+        Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+        Layer.provideMerge(
+          ProjectionStore.layer.pipe(Layer.provide(layerDatabase), Layer.provide(NodeCrypto.layer)),
+        ),
+        Layer.provideMerge(Layer.merge(layerOrchestrator, layerSettings)),
+        Layer.provideMerge(layerDatabase),
+      );
+      const layerPeers = PeerMcpClient.layer.pipe(
+        Layer.provideMerge(PeerLinks.layer),
+        Layer.provide(FetchHttpClient.layer),
+      );
+      const layerSupport = McpToolkitSupport.layerMcpToolkitSupport.pipe(
+        Layer.provideMerge(layerPeers),
+        Layer.provideMerge(layerEnvironment),
+        Layer.provideMerge(layerSecrets),
+        Layer.provideMerge(layerThreads),
+        Layer.provide(FetchHttpClient.layer),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       );
       const provider = makeProviderSnapshot({
         instanceId: codexInstanceId,
@@ -319,73 +295,61 @@ describe("orchestrator MCP toolkit", () => {
       const launchLayer = Layer.unwrap(
         Effect.gen(function* () {
           const host = yield* Orchestrator.OrchestratorV2;
-          return Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-            launch: (input) =>
-              Effect.gen(function* () {
-                launches.push(input);
-                const threadId = ThreadId.make(input.commandId);
-                yield* host.dispatch({
-                  type: "thread.create",
-                  threadId,
-                  commandId: input.commandId,
-                  projectId: input.projectId,
-                  createdBy: input.createdBy,
-                  creationSource: input.creationSource,
-                  title: input.title,
-                  modelSelection: input.modelSelection,
-                  runtimeMode: input.runtimeMode,
-                  interactionMode: input.interactionMode,
-                  branch: null,
-                  worktreePath: cwd,
-                });
-                return {
-                  threadId,
-                  projection: yield* host.getThreadProjection(threadId),
-                  resumed: false,
-                };
-              }).pipe(Effect.orDie),
-          });
+          const real = yield* ThreadLaunchService.ThreadLaunchService;
+          return Layer.succeed(
+            ThreadLaunchService.ThreadLaunchService,
+            ThreadLaunchService.ThreadLaunchService.of({
+              ...real,
+              launch: (input) =>
+                Effect.gen(function* () {
+                  launches.push(input);
+                  const threadId = ThreadId.make(input.commandId);
+                  yield* host.dispatch({
+                    type: "thread.create",
+                    threadId,
+                    commandId: input.commandId,
+                    projectId: input.projectId,
+                    createdBy: input.createdBy,
+                    creationSource: input.creationSource,
+                    title: input.title,
+                    modelSelection: input.modelSelection,
+                    runtimeMode: input.runtimeMode,
+                    interactionMode: input.interactionMode,
+                    branch: null,
+                    worktreePath: cwd,
+                  });
+                  return {
+                    threadId,
+                    projection: yield* host.getThreadProjection(threadId),
+                    resumed: false,
+                  };
+                }).pipe(Effect.orDie),
+            }),
+          );
         }),
       );
       const layerTest = layerOrchestratorToolkit.pipe(
         Layer.provideMerge(
-          Layer.mock(ManagedProjectFolders)({
-            namedProjectsRoot: cwd,
-            ensureBotProject: Effect.succeed({ projectId }),
-          }),
+          Layer.effect(
+            ManagedProjectFolders,
+            Effect.map(ManagedProjectFolders, (real) =>
+              ManagedProjectFolders.of({
+                ...real,
+                namedProjectsRoot: cwd,
+                ensureBotProject: Effect.succeed({ projectId }),
+              }),
+            ),
+          ),
         ),
         Layer.provideMerge(launchLayer),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-        Layer.provideMerge(layerOrchestration),
         Layer.provide(
           CodexOrchestratorReplayHarness.makeProviderAdapterRegistryLayer(transcript).pipe(
             Layer.provide(McpProviderSessions.layer),
           ),
         ),
-        Layer.provide(layerProviderRegistry),
-        Layer.provide(ServerSettings.layerTest()),
-        Layer.provide(layerUnusedScheduledTaskStub),
-        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
-        Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
-        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
-        Layer.provide(
-          Layer.mock(ProjectService.ProjectService)({ workspaceScanDirectory: Effect.succeed }),
-        ),
-        Layer.provideMerge(
-          SecretRequests.layer.pipe(
-            Layer.provide(layerMemorySecretStore),
-            Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
-            Layer.provide(layerOrchestration),
-          ),
-        ),
-        Layer.provide(
-          Layer.merge(
-            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-            HandoffTestkit.layerUnused,
-          ),
-        ),
-        Layer.provideMerge(serverConfigLayer),
-        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provideMerge(layerProviderRegistry),
+        Layer.provideMerge(layerSupport),
       );
 
       yield* Effect.gen(function* () {
@@ -589,6 +553,7 @@ describe("orchestrator MCP toolkit", () => {
             })).isError,
           ).toBe(true);
           const made = yield* invoke("t3_bot_create", create);
+          expect(made.isError ? made.content : null).toBeNull();
           const memory = () => BotBasicMemory.statuses(config.stateDir, invocation.environmentId);
           expect((yield* memory()).get("Docs")?.state).toBe("on");
           expect(made.structuredContent).toEqual({

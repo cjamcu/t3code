@@ -173,7 +173,7 @@ export const makeWatchStore = Effect.gen(function* () {
     cursor: string | null,
   ) => sql`INSERT INTO bot_feed_state VALUES(${scope},${cursor})
     ON CONFLICT(scope) DO UPDATE SET cursor=excluded.cursor`;
-  // Compare a snapshot in one read. Only the eventual winner claims a matching
+  // Compare a snapshot in one read. Each recipient claims a matching
   // event, in the same transaction as its case, so a crash cannot drop it.
   const unseen = Effect.fn("WatchStore.unseen")(function* (scope: string, ids: readonly string[]) {
     const rows = yield* sql<{

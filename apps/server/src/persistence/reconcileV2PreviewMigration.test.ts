@@ -4,7 +4,8 @@ import * as Effect from "effect/Effect";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { migrationManifest, runMigrations } from "./Migrations.ts";
+import ensureBotBackground from "./BotBackgroundSchema.ts";
+import { checkMigrations, migrationManifest, runMigrations } from "./Migrations.ts";
 import PullRequestFilesViewed from "./Migrations/053_PullRequestFilesViewed.ts";
 import RemoveRedundantProjectionIndexes from "./Migrations/056_RemoveRedundantProjectionIndexes.ts";
 import OrchestrationV2 from "./Migrations/055_OrchestrationV2.ts";
@@ -125,7 +126,9 @@ describe("V2 preview upgrade", () => {
         [144, "ScheduledTaskSendMode"],
         [145, "SubagentResultTransferIndex"],
         [146, "EffectOutboxPruneIndex"],
-        [147, "BotBackground"],
+        [147, "WorkflowStepThreadIndex"],
+        [148, "HomeWidgets"],
+        [149, "HomeWidgetInlineWorkOutput"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -179,3 +182,24 @@ describe("V2 preview upgrade", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });
+
+it.effect("preserves pending bot results when upstream reuses migration 147", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runMigrations({ toMigrationInclusive: 146 });
+    yield* ensureBotBackground;
+    yield* sql`INSERT INTO effect_sql_migrations (migration_id,name) VALUES(147,'BotBackground')`;
+    yield* sql`INSERT INTO bot_background(id,owner,anchor,binding,target,source,options,maxChars,created)
+ VALUES('pending','owner','anchor','binding','target','source',0,400,1000)`;
+    assert.isTrue((yield* checkMigrations()).legacyBots);
+    assert.deepStrictEqual(
+      yield* sql`SELECT name FROM effect_sql_migrations WHERE migration_id=147`,
+      [{ name: "BotBackground" }],
+    );
+    yield* runMigrations();
+    assert.deepStrictEqual(yield* runMigrations(), []);
+    assert.isFalse((yield* checkMigrations()).legacyBots);
+    assert.lengthOf(yield* sql`SELECT 1 FROM sqlite_master WHERE name='workflow_steps_thread'`, 1);
+    assert.lengthOf(yield* sql`SELECT 1 FROM bot_background WHERE id='pending' AND done=0`, 1);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);

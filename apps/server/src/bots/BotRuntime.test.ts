@@ -32,7 +32,7 @@ import {
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Continuity from "./BotContinuity.ts";
-import installBackground from "../persistence/Migrations/147_BotBackground.ts";
+import installBackground from "../persistence/BotBackgroundSchema.ts";
 import {
   idleThreadProjection,
   liveThreadShell,
@@ -64,11 +64,9 @@ const services = Layer.mergeAll(
     },
   }),
   FetchHttpClient.layer,
-  Layer.succeed(SecretResolver.SecretResolver, {
-    read: () => Effect.die("unexpected secret"),
-    invalidate: () => Effect.void,
-    label: () => Effect.succeed("fixture"),
-  }),
+  SecretResolver.layer({ drivers: [], secretProviders: Effect.succeed({}) }).pipe(
+    Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+  ),
 );
 const submit = (id: string, message: string, replyTo?: MessageId) => ({
   kind: "submit" as const,

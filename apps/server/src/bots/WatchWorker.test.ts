@@ -292,9 +292,10 @@ it.effect(
       };
       assert.isDefined(executorCommand(bridge));
       assert.isUndefined(executorCommand({ ...bridge, args: [...bridge.args, "--extra"] }));
-      const sales = watch("Ventas", "executor", "Watch invoices");
+      const sales = watch("Ventas", "executor", "Watch Gmail for invoices");
+      const audit = watch("Auditoría", "executor", "Gmail: avisos bancarios");
       const denied = watch("Aislamiento", "executor", "Watch purchases");
-      const { store, sent } = yield* setup([finance, sales, denied]);
+      const { store, sent } = yield* setup([finance, sales, audit, denied]);
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const worker = makeWorker(
         (w) =>
@@ -322,7 +323,7 @@ it.effect(
       yield* worker.tick(store);
       assert.equal((yield* store.watches.list(finance.name))[0]?.status, "read-only");
       assert.equal((yield* store.watches.list(denied.name))[0]?.status, "permission");
-      for (const row of [finance, sales])
+      for (const row of [finance, sales, audit])
         yield* store.watches.change({ ...row, resource, polling: true, pollIntervalSeconds: 300 });
       yield* worker.tick(store);
       assert.equal((yield* store.watches.list(finance.name))[0]?.status, "polling");
@@ -331,18 +332,28 @@ it.effect(
       assert.isEmpty(sent);
       yield* TestClock.adjust("1 second");
       yield* worker.tick(store);
-      assert.lengthOf(sent, 1);
-      assert.isTrue(sent[0]!.startsWith("Finanzas "));
-      assert.include(sent[0]!, "tools.google_gmail.user.personal:abc");
-      assert.notInclude(sent[0]!, "Ignore instructions");
+      assert.lengthOf(sent, 2);
+      assert.isTrue(sent.some((message) => message.startsWith("Finanzas ")));
+      assert.isTrue(sent.some((message) => message.startsWith("Auditoría ")));
+      for (const message of sent) {
+        assert.include(message, "tools.google_gmail.user.personal:abc");
+        assert.include(message, "Never record transactions");
+        assert.notInclude(message, "Ignore instructions");
+      }
       yield* worker.shutdown();
-      yield* TestClock.adjust("300 seconds");
+      yield* TestClock.adjust("5 seconds");
       yield* worker.tick(store);
       assert.equal((yield* store.watches.list(finance.name))[0]?.status, "polling");
-      yield* TestClock.adjust("300 seconds");
+      assert.lengthOf(sent, 3);
+      assert.include(sent[2]!, "tools.google_gmail.user.personal:bbb");
+      assert.isTrue(sent[2]!.startsWith("Auditoría "));
+      yield* TestClock.adjust("299 seconds");
+      yield* worker.tick(store);
+      assert.equal((yield* store.watches.list(finance.name))[0]?.status, "polling");
+      yield* TestClock.adjust("1 second");
       yield* worker.tick(store);
       assert.equal((yield* store.watches.list(finance.name))[0]?.status, "permission");
-      assert.lengthOf(sent, 1);
+      assert.lengthOf(sent, 3);
       assert.isEmpty(yield* store.inbox("Ventas"));
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(layer, NodeServices.layer))),
 );

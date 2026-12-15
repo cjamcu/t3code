@@ -19,7 +19,7 @@ import * as Memory from "../bots/BotMemory.ts";
 import * as BotAccess from "../bots/BotAccess.ts";
 import * as ServerConfig from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { toolRegistrationServices } from "./McpRegistration.testkit.ts";
+import { toolRegistrationServices } from "../mcp/McpRegistration.testkit.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";

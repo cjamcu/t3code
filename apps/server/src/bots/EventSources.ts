@@ -30,6 +30,9 @@ const families = [
     "bank",
     "banking",
     "banco",
+    "bancos",
+    "banks",
+    "nubank",
     "bancario",
     "bancaria",
     "bancarios",
@@ -51,9 +54,20 @@ const families = [
     "payment",
     "transaction",
     "transferencia",
+    "transferencias",
+    "transferiste",
+    "transacciones",
+    "purchases",
+    "abono",
+    "abonos",
+    "consignacion",
+    "consignaciones",
+    "rechazado",
+    "rechazada",
+    "retiros",
+    "compraste",
     "retiro",
     "consumo",
-    "retiros",
     "movimiento",
     "movimientos",
     "transfer",
@@ -64,6 +78,19 @@ const families = [
     "transaccion",
     "tarjeta",
     "expense",
+  ],
+  [
+    "envio",
+    "envios",
+    "paquete",
+    "paquetes",
+    "shipment",
+    "shipping",
+    "parcel",
+    "tracking",
+    "entrega",
+    "entregado",
+    "delivery",
   ],
   ["mail", "inbox", "gmail", "correo", "correos", "email", "messages"],
   ["incidente", "incidentes", "incident", "incidents", "outage", "caida", "caidas"],
@@ -102,6 +129,8 @@ export function route(watches: readonly WatchRow[], event: Incoming) {
   let selected: WatchRow | undefined;
   for (const watch of watches) {
     const criteria = tokens(watch.instruction);
+    // Gmail is the channel, not a match for every topic on that channel.
+    if (criteria.size > 1) criteria.delete("mail");
     const hits = overlap(criteria, event.terms);
     if (!hits) continue;
     // A generic receipt alone does not establish that it came from a bank.
