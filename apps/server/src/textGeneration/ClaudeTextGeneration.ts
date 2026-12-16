@@ -222,7 +222,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     // One fixed folder: Claude Code keeps a ~/.claude/projects entry for every cwd it runs in.
     const titleDirectory = path.join(serverConfig.providerStatusCacheDir, "claude-title");
     const workingDirectory =
-      operation === "generateThreadTitle"
+      operation === "generateThreadTitle" || operation === "classifyBotEvents"
         ? yield* fileSystem.makeDirectory(titleDirectory, { recursive: true }).pipe(
             Effect.as(titleDirectory),
             Effect.mapError((cause) =>
@@ -332,6 +332,11 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       const streamJson = withImages && imageStdin !== undefined;
       const stdin = streamJson ? imageStdin : prompt;
       const managedMcpConfig = yield* hasClaudeManagedMcpConfig();
+      if (operation === "classifyBotEvents" && managedMcpConfig)
+        return yield* new TextGenerationError({
+          operation,
+          detail: "Cannot isolate managed tools.",
+        });
       const spawnCommand = yield* resolveSpawnCommand(
         claudeSettings.binaryPath || "claude",
         [
@@ -409,7 +414,9 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       runClaudeCommand(true, withImages).pipe(
         Effect.filterOrElse(
           (result) =>
-            result.exitCode === 0 || !result.stderr.includes(NO_SESSION_PERSISTENCE_REJECTED),
+            operation === "classifyBotEvents" ||
+            result.exitCode === 0 ||
+            !result.stderr.includes(NO_SESSION_PERSISTENCE_REJECTED),
           () => runClaudeCommand(false, withImages),
         ),
       );
@@ -495,6 +502,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     "ClaudeTextGeneration",
     <S extends Schema.Top>(request: TextGenerationOperations.Request<S>) =>
       Effect.scoped(runClaudeJson(request)),
-    { enforcesOutputSchema: true },
+    { enforcesOutputSchema: true, toolFreeClassification: true },
   );
 });

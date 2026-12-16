@@ -292,6 +292,12 @@ const watch = Command.make("watch", {
   server: Flag.String("server").pipe(Flag.optional),
   instruction: Flag.String("instruction").pipe(Flag.optional),
   resource: Flag.String("resource").pipe(Flag.optional),
+  semanticRouting: Flag.Boolean("semantic-routing").pipe(
+    Flag.withDefault(false),
+    Flag.withDescription(
+      "Let the configured text provider select a specialist from redacted event previews. Requires --auto-route.",
+    ),
+  ),
   autoRoute: Flag.Boolean("auto-route").pipe(
     Flag.withDefault(false),
     Flag.withDescription(
@@ -314,6 +320,7 @@ const watch = Command.make("watch", {
           const input = yield* decodeWatchChange({
             operation: flags.operation,
             autoRoute: flags.autoRoute,
+            semanticRouting: flags.semanticRouting,
             name: flags.name,
             threadId: bot.threadId,
             server: Option.getOrUndefined(flags.server),

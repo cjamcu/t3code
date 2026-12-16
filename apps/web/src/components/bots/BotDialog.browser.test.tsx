@@ -487,6 +487,9 @@ it("edits polling only by opt-in and removes the watch from the linked bot", asy
                       : [
                           {
                             ...watch,
+                            resource: input.resource ?? null,
+                            autoRoute: !!input.autoRoute,
+                            semanticRouting: !!input.semanticRouting,
                             polling: !!input.polling,
                             ...(input.pollIntervalSeconds
                               ? { pollIntervalSeconds: input.pollIntervalSeconds }
@@ -514,7 +517,11 @@ it("edits polling only by opt-in and removes the watch from the linked bot", asy
   await expect.element(toggle).toHaveAttribute("aria-checked", "false");
   const interval = page.getByRole("combobox", { name: "Interval" });
   await expect.element(interval).not.toBeInTheDocument();
+  const ai = page.getByRole("switch", { name: "AI routing" });
+  await expect.element(ai).not.toBeInTheDocument();
   await userEvent.click(page.getByRole("switch", { name: "Automatic routing" }));
+  await expect.element(ai).toHaveAttribute("aria-checked", "false");
+  await userEvent.click(ai);
   await userEvent.click(toggle);
   await expect.element(interval).toHaveTextContent("Every 5 min");
   await userEvent.click(interval);
@@ -528,11 +535,17 @@ it("edits polling only by opt-in and removes the watch from the linked bot", asy
     polling: true,
     pollIntervalSeconds: 5,
     autoRoute: true,
+    semanticRouting: true,
     resource: "abc",
     server: "Inbox",
   });
+  await expect.element(page.getByText("AI routing", { exact: true })).toBeVisible();
   await userEvent.click(edit);
   await expect.element(interval).toHaveTextContent("Every 5 sec");
+  await expect.element(ai).toHaveAttribute("aria-checked", "true");
+  await userEvent.click(page.getByRole("combobox", { name: "Choose a resource" }));
+  await userEvent.click(page.getByRole("option", { name: "Gmail · other@example.invalid" }));
+  await expect.element(ai).toHaveAttribute("aria-checked", "false");
   await userEvent.click(page.getByRole("button", { name: "Remove", exact: true }));
   await expect.element(page.getByText("Bank alerts")).not.toBeInTheDocument();
   expect(calls.at(-1)).toMatchObject({

@@ -122,6 +122,14 @@ export interface TranscriptionPostProcessingResult {
 }
 
 export interface ProviderTextGeneration {
+  /** Only exposed by runners that disable tools for untrusted event input. */
+  readonly classifyBotEvents?: (input: {
+    cwd: string;
+    prompt: string;
+    modelSelection: ModelSelection;
+    projectId?: ProjectId;
+  }) => Effect.Effect<{ readonly routes: readonly number[] }, TextGenerationError>;
+
   readonly generateTranscriptionPostProcessing: (
     input: TranscriptionPostProcessingInput,
   ) => Effect.Effect<TranscriptionPostProcessingResult, TextGenerationError>;

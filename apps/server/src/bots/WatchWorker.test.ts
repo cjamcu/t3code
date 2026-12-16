@@ -4,7 +4,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { ExecutorGmail, executorCommand } from "./ExecutorGmail.ts";
 import { url, adapter, peer, executorPeer } from "./events.testkit.ts";
 import { it, assert } from "@effect/vitest";
-import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, ThreadId, TextGenerationError } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -12,6 +12,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Bots from "./Bots.ts";
 import { EventSource } from "./EventSources.ts";
 import { digest, McpEvents } from "./McpEvents.ts";
+import type { Classifier } from "./EventRouting.ts";
 import { makeWorker } from "./WatchWorker.ts";
 
 const flush = TestClock.adjust("5 seconds");
@@ -35,7 +36,7 @@ const setup = Effect.fn("test.setup")(function* (rows: readonly (typeof finance)
   const gmail = peer();
   const direct = peer(true);
   const access = new Set<string>();
-  const build = () =>
+  const build = (classifier?: Classifier) =>
     makeWorker(
       (w) =>
         Effect.succeed(
@@ -67,6 +68,8 @@ const setup = Effect.fn("test.setup")(function* (rows: readonly (typeof finance)
           sent.push(delivery.threadId + " " + delivery.message);
           return true;
         }),
+      undefined,
+      classifier,
     );
   for (const row of rows) {
     access.add(row.name);
@@ -274,6 +277,32 @@ it.effect(
     }).pipe(Effect.provide(layer)),
 );
 
+const executorWorker = Effect.fn("test.executorWorker")(function* (
+  sent: string[],
+  classifier?: Classifier,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const worker = makeWorker(
+    (w) =>
+      Effect.succeed({
+        partition: w.resource ?? "",
+        binding: "executor",
+        projectId: ProjectId.make("bots"),
+        open: () =>
+          new ExecutorGmail(ChildProcess.make(process.execPath, ["-e", executorPeer]), spawner),
+      }),
+    (_, delivery) =>
+      Effect.sync(() => {
+        sent.push(delivery.threadId + " " + delivery.message);
+        return true;
+      }),
+    undefined,
+    classifier,
+  );
+  yield* Effect.addFinalizer(() => worker.shutdown());
+  return worker;
+});
+
 it.effect(
   "runs the Executor Gmail programs over stdio, requires an account, pages and queues a bank notice only once",
   () =>
@@ -296,23 +325,7 @@ it.effect(
       const audit = watch("Auditoría", "executor", "Gmail: avisos bancarios");
       const denied = watch("Aislamiento", "executor", "Watch purchases");
       const { store, sent } = yield* setup([finance, sales, audit, denied]);
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const worker = makeWorker(
-        (w) =>
-          Effect.succeed({
-            partition: w.resource ?? "",
-            binding: "executor",
-            projectId: ProjectId.make("bots"),
-            open: () =>
-              new ExecutorGmail(ChildProcess.make(process.execPath, ["-e", executorPeer]), spawner),
-          }),
-        (_, delivery) =>
-          Effect.sync(() => {
-            sent.push(delivery.threadId + " " + delivery.message);
-            return true;
-          }),
-      );
-      yield* Effect.addFinalizer(() => worker.shutdown());
+      const worker = yield* executorWorker(sent);
       yield* worker.tick(store);
       const [choice] = yield* store.watches.list(finance.name);
       assert.equal(choice?.status, "choose");
@@ -358,24 +371,27 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(layer, NodeServices.layer))),
 );
 
+const addBot = (store: Bots.Bots["Service"], access: Set<string>) =>
+  Effect.fn("test.add")(function* (name: string, goal: string, groupName?: string) {
+    yield* store.create({
+      name,
+      goal,
+      groupName: groupName ?? null,
+      source: null,
+      threshold: 1,
+      windowMinutes: 10,
+      threadId: null,
+    });
+    yield* store.bindDedicated(name, yield* store.launchKey(name), name);
+    access.add(name);
+  });
+
 it.effect(
   "routes one shared feed to new specialists, falls back on ties and revocation, and stops on pause",
   () =>
     Effect.gen(function* () {
       const { store, gmail, sent, access, build } = yield* setup([]);
-      const add = Effect.fn("test.add")(function* (name: string, goal: string, groupName?: string) {
-        yield* store.create({
-          name,
-          goal,
-          groupName: groupName ?? null,
-          source: null,
-          threshold: 1,
-          windowMinutes: 10,
-          threadId: null,
-        });
-        yield* store.bindDedicated(name, yield* store.launchKey(name), name);
-        access.add(name);
-      });
+      const add = addBot(store, access);
       yield* add("Main", "Coordinate");
       const general = {
         ...watch("Main", "executor", "Review new events"),
@@ -435,5 +451,92 @@ it.effect(
       assert.isTrue(
         yield* store.watches.change({ ...general, name: "Maps", threadId: ThreadId.make("Maps") }),
       );
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect(
+  "routes one Gmail thread together across pages and restarts without sending secrets to the classifier",
+  () =>
+    Effect.gen(function* () {
+      const { store, sent, access } = yield* setup([]);
+      const add = addBot(store, access);
+      yield* add("Main", "Coordinate");
+      yield* add("Travel", "Bookings.\n\nPrivate examples.");
+      const rule = {
+        ...watch("Main", "executor", "Review"),
+        autoRoute: true,
+        semanticRouting: true,
+        resource: digest("tools.google_gmail.user.personal|test@example.invalid"),
+        polling: true,
+        pollIntervalSeconds: 300 as const,
+      };
+      assert.isTrue(yield* store.watches.change(rule));
+      assert.isTrue((yield* store.watches.list())[0]?.semanticRouting);
+      const prompts: string[] = [];
+      const worker = yield* executorWorker(sent, (prompt) =>
+        Effect.sync(() => {
+          prompts.push(prompt);
+          return [1];
+        }),
+      );
+      yield* worker.tick(store);
+      assert.isEmpty(prompts);
+      yield* TestClock.adjust("300 seconds");
+      yield* worker.tick(store);
+      assert.lengthOf(sent, 2);
+      yield* worker.shutdown();
+      yield* flush;
+      yield* worker.tick(store);
+      assert.lengthOf(sent, 3);
+      assert.isTrue(sent.every((s) => s.startsWith("Travel ")));
+      assert.lengthOf(prompts, 1);
+      assert.include(prompts[0]!, "booking");
+      assert.notMatch(prompts[0]!, /user@|991122|secret.invalid|Private examples|123abc/);
+      assert.notInclude(sent.join(" "), "booking");
+      yield* store.watches.change({ ...rule, semanticRouting: false });
+      assert.isUndefined((yield* store.watches.list())[0]?.semanticRouting);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(layer, NodeServices.layer))),
+);
+
+it.effect(
+  "excludes unauthorized roles and falls back safely after a revoked choice, invalid response or failed classifier",
+  () =>
+    Effect.gen(function* () {
+      const { store, access, gmail, build, sent } = yield* setup([]);
+      const add = addBot(store, access);
+      yield* add("Main", "Coordinate");
+      yield* add("Hidden", "Inaccessible role");
+      yield* add("Finance", "Invoices");
+      access.delete("Hidden");
+      const rule = {
+        ...watch("Main", "executor", "Review"),
+        autoRoute: true,
+        semanticRouting: true,
+        resource: digest("mail://inbox"),
+      };
+      assert.isTrue(yield* store.watches.change(rule));
+      const prompts: string[] = [];
+      const worker = build((prompt) => {
+        prompts.push(prompt);
+        if (prompts.length === 1) access.delete("Finance");
+        if (prompts.length === 3)
+          return Effect.fail(
+            new TextGenerationError({ operation: "classifyBotEvents", detail: "down" }),
+          );
+        return Effect.succeed(prompts.length === 2 ? [900] : [1]);
+      });
+      yield* Effect.addFinalizer(() => worker.shutdown());
+      yield* worker.tick(store);
+      for (const id of ["first", "first", "invalid", "failed"]) {
+        access.add("Finance");
+        gmail.events.push({ id, subject: "Bank payment" });
+        gmail.update();
+        yield* flush;
+        yield* worker.tick(store);
+      }
+      assert.lengthOf(prompts, 3);
+      assert.notInclude(prompts.join(" "), "Hidden");
+      assert.lengthOf(sent, 3);
+      assert.isTrue(sent.every((s) => s.startsWith("Main ")));
     }).pipe(Effect.scoped, Effect.provide(layer)),
 );

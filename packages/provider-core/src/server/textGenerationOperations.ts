@@ -123,6 +123,7 @@ export function fromRunner(
   runner: Runner,
   options?: {
     readonly timesResponse?: boolean;
+    readonly toolFreeClassification?: boolean;
     /** The runner makes the model reply in `outputSchema`, so prompts need not ask for JSON. */
     readonly enforcesOutputSchema?: boolean;
   },
@@ -245,6 +246,19 @@ export function fromRunner(
   });
 
   return {
+    ...(options?.toolFreeClassification
+      ? {
+          classifyBotEvents: (input) =>
+            run({
+              operation: "classifyBotEvents",
+              cwd: input.cwd,
+              modelSelection: input.modelSelection,
+              prompt: input.prompt,
+              outputSchema: Schema.Struct({ routes: Schema.Array(Schema.Int) }),
+              responseTimeout: "20 seconds",
+            }),
+        }
+      : {}),
     generateCommitMessage,
     generatePrContent,
     generateBranchName,

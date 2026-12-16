@@ -13,6 +13,7 @@ export type WatchRow = {
   instruction: string;
   resource: string | null;
   autoRoute?: number;
+  semanticRouting?: number;
   routedBy?: string;
   polling: number;
   pollIntervalSeconds: Seconds;
@@ -51,6 +52,13 @@ export const makeWatchStore = Effect.gen(function* () {
     name TEXT NOT NULL, server TEXT NOT NULL, resource TEXT NOT NULL,
     PRIMARY KEY(server,resource), UNIQUE(name,server),
     FOREIGN KEY(name,server) REFERENCES bot_watches(name,server) ON DELETE CASCADE)`;
+  yield* sql`CREATE TABLE IF NOT EXISTS bot_semantic_routes (
+    name TEXT NOT NULL, server TEXT NOT NULL, PRIMARY KEY(name,server),
+    FOREIGN KEY(name,server) REFERENCES bot_auto_routes(name,server) ON DELETE CASCADE)`;
+  yield* sql`CREATE TABLE IF NOT EXISTS bot_mail_threads (
+    scope TEXT NOT NULL, conversation TEXT NOT NULL, name TEXT NOT NULL, episode TEXT NOT NULL, threadId TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation),
+    FOREIGN KEY(name,episode) REFERENCES bot_cases(name,episode) ON DELETE CASCADE)`;
   yield* sql`CREATE TABLE IF NOT EXISTS bot_watch_intervals (
     name TEXT NOT NULL, server TEXT NOT NULL, seconds INTEGER NOT NULL, effective INTEGER,
     PRIMARY KEY(name,server), FOREIGN KEY(name,server) REFERENCES bot_watches(name,server) ON DELETE CASCADE)`;
@@ -66,6 +74,7 @@ export const makeWatchStore = Effect.gen(function* () {
   // Watches already polling before intervals were configurable keep their one-minute cadence.
   const rows = (name?: string) => sql<WatchRow>`SELECT w.*,b.paused AS disabled,b.goal,
     EXISTS(SELECT 1 FROM bot_auto_routes r WHERE r.name=w.name AND r.server=w.server AND r.resource=w.resource) AS autoRoute,
+    EXISTS(SELECT 1 FROM bot_semantic_routes s WHERE s.name=w.name AND s.server=w.server) AS semanticRouting,
     coalesce(i.seconds,CASE WHEN w.polling=1 THEN 60 ELSE ${DEFAULT_BOT_POLL_SECONDS} END) AS pollIntervalSeconds,
     i.effective AS effectivePollIntervalSeconds FROM bot_watches w
     LEFT JOIN bot_watch_intervals i ON i.name=w.name AND i.server=w.server
@@ -79,6 +88,7 @@ export const makeWatchStore = Effect.gen(function* () {
       instruction: w.instruction,
       resource: w.resource,
       ...(w.autoRoute ? { autoRoute: true } : {}),
+      ...(w.semanticRouting ? { semanticRouting: true } : {}),
       polling: !!w.polling,
       pollIntervalSeconds: w.pollIntervalSeconds,
       ...(w.status === "polling" &&
@@ -114,7 +124,7 @@ export const makeWatchStore = Effect.gen(function* () {
           (c.autoRoute
             ? "Review unmatched events, alert only when relevant and ask if a decision is needed. Read only."
             : undefined);
-        if (!instruction) return false;
+        if (!instruction || (c.semanticRouting && !c.autoRoute)) return false;
         if (c.autoRoute) {
           if (!c.resource) return false;
           const [owner] =
@@ -131,6 +141,8 @@ export const makeWatchStore = Effect.gen(function* () {
         yield* sql`DELETE FROM bot_auto_routes WHERE name=${c.name} AND server=${c.server}`;
         if (c.autoRoute && c.resource)
           yield* sql`INSERT INTO bot_auto_routes(name,server,resource) VALUES(${c.name},${c.server},${c.resource})`;
+        if (c.semanticRouting)
+          yield* sql`INSERT INTO bot_semantic_routes(name,server) VALUES(${c.name},${c.server})`;
       }
       const seconds = c.pollIntervalSeconds ?? (existing?.polling ? 60 : DEFAULT_BOT_POLL_SECONDS);
       yield* sql`INSERT INTO bot_watch_intervals(name,server,seconds) VALUES(${c.name},${c.server},${seconds})
@@ -228,6 +240,23 @@ export const makeWatchStore = Effect.gen(function* () {
     SELECT p.name,p.threadId,p.goal,p.groupName FROM bot_profiles p
     WHERE p.dedicated=1 AND p.paused=0 AND p.threadId IS NOT NULL AND p.name<>${owner.name}
     AND NOT EXISTS (SELECT 1 FROM bot_watches w WHERE w.name=p.name AND w.server=${owner.server})`;
+  const rememberThread = (
+    scope: string,
+    conversation: string,
+    watch: WatchRow,
+    episode: string,
+  ) => sql`
+    INSERT INTO bot_mail_threads(scope,conversation,name,episode,threadId)
+    VALUES(${scope},${conversation},${watch.name},${episode},${watch.threadId})
+    ON CONFLICT(scope,conversation) DO UPDATE SET name=excluded.name,episode=excluded.episode,threadId=excluded.threadId`;
+  const openThreads = (scope: string, conversations: readonly string[]) => sql<{
+    conversation: string;
+    threadId: string;
+  }>`
+    SELECT t.conversation,t.threadId FROM bot_mail_threads t JOIN bot_cases c USING(name,episode)
+    JOIN bots b ON b.name=t.name AND b.threadId=t.threadId
+    WHERE t.scope=${scope} AND t.conversation IN (SELECT value FROM json_each(${encodeIds(conversations)}))
+    AND c.status='sent' AND b.paused=0`;
   const record = Effect.fn("WatchStore.record")(function* (
     watch: WatchRow,
     episode: string,
@@ -248,6 +277,8 @@ export const makeWatchStore = Effect.gen(function* () {
   return {
     rows,
     specialists,
+    rememberThread,
+    openThreads,
     list,
     change,
     pin,

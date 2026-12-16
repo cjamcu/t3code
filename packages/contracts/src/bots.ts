@@ -37,6 +37,7 @@ export const BotWatchChange = Schema.Struct({
   instruction: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(500))),
   resource: Schema.optionalKey(BotKey),
   autoRoute: Schema.optionalKey(Schema.Boolean),
+  semanticRouting: Schema.optionalKey(Schema.Boolean),
   polling: Schema.optionalKey(Schema.Boolean),
   pollIntervalSeconds: Schema.optionalKey(BotPollSeconds),
 });
@@ -47,6 +48,7 @@ export const BotWatch = Schema.Struct({
   instruction: Schema.String,
   resource: Schema.NullOr(Schema.String),
   autoRoute: Schema.optionalKey(Schema.Boolean),
+  semanticRouting: Schema.optionalKey(Schema.Boolean),
   polling: Schema.Boolean,
   pollIntervalSeconds: Schema.optionalKey(BotPollSeconds),
   effectivePollIntervalSeconds: Schema.optionalKey(BotPollSeconds),

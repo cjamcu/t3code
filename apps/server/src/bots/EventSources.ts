@@ -125,6 +125,8 @@ function overlap(left: Set<string>, right: Set<string>) {
 }
 export type Incoming = {
   evidence?: TransferEvidence;
+  preview: string;
+  conversation?: string;
   id: string;
   reference: string;
   terms: Set<string>;
@@ -221,15 +223,21 @@ const generic = new Set([
   "nuevas",
   "check",
 ]);
-type Specialist = Pick<WatchRow, "name" | "threadId" | "goal"> & { groupName: string | null };
+export type Specialist = Pick<WatchRow, "name" | "threadId" | "goal"> & {
+  groupName: string | null;
+};
+export function explicitRoute(owner: WatchRow, rules: readonly WatchRow[], event: Incoming) {
+  const explicit = rules.filter((w) => w.id !== owner.id && route([w], event));
+  return explicit.length > 1 ? owner : explicit[0];
+}
 export function autoRoute(
   owner: WatchRow,
   rules: readonly WatchRow[],
   profiles: readonly Specialist[],
   event: Incoming,
 ): WatchRow {
-  const explicit = rules.filter((w) => w.id !== owner.id && route([w], event));
-  if (explicit.length) return explicit.length === 1 ? explicit[0]! : owner;
+  const explicit = explicitRoute(owner, rules, event);
+  if (explicit) return explicit;
   const terms = new Set([...event.terms].filter((word) => !generic.has(word)));
   let best = 0;
   let winner: Specialist | undefined;
@@ -252,7 +260,9 @@ export function autoRoute(
       winner = p;
     } else if (score === best) winner = undefined;
   }
-  if (!winner) return owner;
+  return winner ? forSpecialist(owner, winner) : owner;
+}
+export function forSpecialist(owner: WatchRow, winner: Specialist): WatchRow {
   return {
     ...owner,
     name: winner.name,
@@ -293,6 +303,7 @@ export function decodeEvent(raw: unknown, account: string | undefined): Incoming
     ...(evidence ? { evidence } : {}),
     id: digest(stable),
     reference: /^[A-Za-z0-9_.:-]{1,100}$/.test(stable) ? stable : digest(stable),
+    preview: text.slice(0, 1024),
     terms: tokens(text.slice(0, 4000)),
   };
 }

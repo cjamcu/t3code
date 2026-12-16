@@ -110,6 +110,7 @@ export class Bots extends Context.Service<
       scope: string,
       event: string,
       reference: string,
+      conversation?: string,
     ) => Result<Outcome>;
     readonly atDestination: <A, E>(
       name: string,
@@ -443,6 +444,7 @@ const make = Effect.gen(function* () {
     scope: string,
     event: string,
     reference: string,
+    conversation?: string,
   ): Effect.fn.Return<Outcome, SqlError | BotError> {
     const bot = yield* get(watch.name);
     if (bot.paused || bot.threadId !== watch.threadId || bot.goal !== watch.goal)
@@ -464,7 +466,10 @@ const make = Effect.gen(function* () {
       });
     if (!(yield* watches.record(watch, episode, evidence)))
       return yield* new BotError({ reason: "changed" });
-    return yield* signal({ name: watch.name, source: watch.server, episode, event }, true);
+    const outcome = yield* signal({ name: watch.name, source: watch.server, episode, event }, true);
+    if (conversation && outcome.status === "sending")
+      yield* watches.rememberThread(scope, conversation, watch, episode);
+    return outcome;
   }, sql.withTransaction);
   const retry = Effect.fn("Bots.retry")(function* (name: string, episode: string) {
     return yield* claim(name, episode, "failed");

@@ -1,3 +1,5 @@
+import { TextGeneration } from "../textGeneration/TextGeneration.ts";
+import { type Classifier, semanticRoutes } from "./EventRouting.ts";
 import { independent } from "./BotRouting.ts";
 import type { Sink } from "./BotFollowups.ts";
 import {
@@ -24,7 +26,15 @@ import { McpClientOAuth } from "../mcp/McpClientOAuth.ts";
 import { resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import { environmentReferenceNames } from "../mcp/mcpEnvironmentReferences.ts";
 import { digest, FeedFailure, isFeedFailure, McpEvents } from "./McpEvents.ts";
-import { type Adapter, Adapters, EventSource, route, autoRoute } from "./EventSources.ts";
+import {
+  type Adapter,
+  Adapters,
+  EventSource,
+  route,
+  autoRoute,
+  forSpecialist,
+  type Specialist,
+} from "./EventSources.ts";
 import type { WatchRow } from "./WatchStore.ts";
 import * as Bots from "./Bots.ts";
 
@@ -66,6 +76,7 @@ export function makeWorker(
     delivery: Extract<Bots.Outcome, { status: "sending" }>,
   ) => Effect.Effect<boolean>,
   isolated?: Sink,
+  classifier?: Classifier,
 ) {
   const active = new Map<string, Live>();
   const retry = new Map<string, { at: number; delay: number; reason: string }>();
@@ -206,8 +217,11 @@ export function makeWorker(
               ) {
                 source.client.dirty = false;
                 const [checkpoint] = yield* watches.checkpoint(scope);
+                const candidates = allowed.map((m) => m.watch);
+                const owner = candidates.find((w) => w.autoRoute);
+                const semantic = !!owner?.semanticRouting && !isolated && !!checkpoint;
                 const batch = yield* attempt(() =>
-                  source.read(resource, checkpoint?.cursor ?? null),
+                  source.read(resource, checkpoint?.cursor ?? null, semantic),
                 );
                 const unseen = yield* watches.unseen(
                   scope,
@@ -241,12 +255,54 @@ export function makeWorker(
                   }
                 }
                 const processed: string[] = [];
-                const candidates = allowed.map((m) => m.watch);
-                const owner = candidates.find((w) => w.autoRoute);
                 const profiles =
                   owner && checkpoint && !isolated && unseen.size
                     ? yield* watches.specialists(owner)
                     : [];
+                let classified: Map<string, WatchRow> | undefined;
+                // Read the same page again for the surplus. Persisted receipts
+                // skip the prefix even after a restart. One model call per tick.
+                const deferred = semantic && unseen.size > 20;
+                if (deferred) for (const id of [...unseen].slice(20)) unseen.delete(id);
+                if (semantic && owner && unseen.size) {
+                  const sameConnection = (access: Access | string) =>
+                    typeof access !== "string" &&
+                    access.binding === binding &&
+                    access.revision === live.revision &&
+                    access.partition === entries[0]!.access.partition;
+                  const eligible: Specialist[] = [];
+                  for (const p of profiles) {
+                    if (sameConnection(yield* authorize(forSpecialist(owner, p)))) eligible.push(p);
+                  }
+                  const events = [
+                    ...new Map(
+                      batch.events
+                        .filter((event) => unseen.has(event.id))
+                        .map((event) => [event.id, event]),
+                    ).values(),
+                  ];
+                  const conversations = events.flatMap((event) =>
+                    event.conversation ? [event.conversation] : [],
+                  );
+                  const open = conversations.length
+                    ? yield* watches.openThreads(scope, conversations)
+                    : [];
+                  const fresh = (yield* watches.rows(owner.name)).find(
+                    (w) => w.id === owner.id && w.semanticRouting && !w.disabled && !w.paused,
+                  );
+                  const coordinator = fresh ? yield* authorize(fresh) : "permission";
+                  if (typeof coordinator === "string" || !sameConnection(coordinator))
+                    return yield* FeedFailure.ofMessage("permission");
+                  classified = yield* semanticRoutes(
+                    owner,
+                    candidates,
+                    eligible,
+                    events,
+                    open,
+                    coordinator.projectId,
+                    classifier,
+                  );
+                }
                 for (const event of batch.events) {
                   if (!unseen.delete(event.id)) continue;
                   processed.push(event.id);
@@ -256,7 +312,11 @@ export function makeWorker(
                   // Legacy receipts remain valid when upgrading an existing mailbox.
                   const gmail = source instanceof ExecutorGmail;
                   const recipients = owner
-                    ? [autoRoute(owner, candidates, profiles, event)]
+                    ? [
+                        classified
+                          ? (classified.get(event.id) ?? owner)
+                          : autoRoute(owner, candidates, profiles, event),
+                      ]
                     : gmail
                       ? candidates.filter((watch) => route([watch], event))
                       : [route(candidates, event)];
@@ -290,6 +350,7 @@ export function makeWorker(
                       receipt,
                       event.id,
                       event.reference,
+                      semantic ? event.conversation : undefined,
                     );
                     if (outcome.status === "sending") {
                       const sent = yield* deliver(current.projectId, outcome);
@@ -298,13 +359,14 @@ export function makeWorker(
                   }
                 }
                 if (processed.length) yield* watches.skip(scope, processed);
-                if (!checkpoint || checkpoint.cursor !== batch.cursor)
+                if (deferred) source.client.dirty = true;
+                else if (!checkpoint || checkpoint.cursor !== batch.cursor)
                   yield* watches.advance(scope, batch.cursor);
                 if (source.client.failure)
                   return yield* FeedFailure.ofMessage(source.client.failure);
                 // One page per worker tick bounds latency for other accounts. Persist
                 // the cursor before continuing and start the interval only on the last page.
-                const more = "more" in batch && batch.more;
+                const more = deferred || ("more" in batch && batch.more);
                 if (!source.subscribed && !more) yield* watches.markPoll(scope, now);
                 live.lastRead = more ? -Infinity : now;
               }
@@ -437,7 +499,19 @@ export const layer = Layer.effectDiscard(
       },
       Effect.orElseSucceed(() => "permission"),
     );
-    const worker = makeWorker(authorize, queueToBot(threads));
+    const generation = yield* TextGeneration;
+    const classify: Classifier = Effect.fn("WatchWorker.classify")(function* (prompt, projectId) {
+      if (!generation.classifyBotEvents) return [];
+      const { textGenerationModelSelection: modelSelection } = yield* settings.getSettings;
+      const result = yield* generation.classifyBotEvents({
+        cwd: dir,
+        prompt,
+        projectId,
+        modelSelection,
+      });
+      return result.routes;
+    });
+    const worker = makeWorker(authorize, queueToBot(threads), undefined, classify);
     const reconcile = Effect.gen(function* () {
       if (!(yield* fs.exists(path.join(dir, "bots.sqlite")))) return yield* worker.shutdown();
       adapters = (yield* fs.exists(file))

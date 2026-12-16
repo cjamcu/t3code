@@ -57,7 +57,7 @@ for (const c of accounts.slice(0,50)) {
 return { available };
 `;
 
-function gmailChanges(address: string, email: string, cursor: string | null) {
+function gmailChanges(address: string, email: string, cursor: string | null, semantic: boolean) {
   const input = JSON.stringify({ address, email, cursor });
   return (
     inventory +
@@ -86,7 +86,7 @@ for (const change of delta.data.history ?? []) {
     seen.add(message.id);
     const meta = await api.messages.get({
       userId:email, id:message.id, format:"metadata", metadataHeaders:["From","Subject","To"],
-      fields:"id,labelIds,payload(headers)"
+      fields:"id,labelIds,payload(headers)${semantic ? ",threadId,snippet" : ""}"
     });
     if (!meta.ok) {
       if (meta.error.status === 404) continue;
@@ -95,7 +95,7 @@ for (const change of delta.data.history ?? []) {
     if (meta.data.id !== message.id) return {error:"format"};
     if (meta.data.labelIds?.some(l=>["SPAM","TRASH","DRAFT","SENT"].includes(l))) continue;
     const get = name => meta.data.payload?.headers?.find(h=>h.name.toLowerCase()===name)?.value?.slice(0,512);
-    events.push({id:message.id, from:get("from"), to:get("to"), subject:get("subject")});
+    events.push({id:message.id, from:get("from"), to:get("to"), subject:get("subject")${semantic ? ",threadId:meta.data.threadId,snippet:meta.data.snippet?.slice(0,240)" : ""}});
   }
 }
 const next = delta.data.nextPageToken;
@@ -204,10 +204,10 @@ export class ExecutorGmail {
   }
   readonly read = Effect.fn("ExecutorGmail.read")(
     { self: this },
-    function* (resource: Resource, cursor: string | null) {
+    function* (resource: Resource, cursor: string | null, semantic = false) {
       const address = this.addresses.get(resource.key);
       if (!address || !resource.account || !this.execute) return yield* fail("account");
-      const result = yield* this.execute(gmailChanges(address, resource.account, cursor));
+      const result = yield* this.execute(gmailChanges(address, resource.account, cursor, semantic));
       const { historyId, pageToken, events, email } = result;
       if (email !== resource.account) return yield* fail("account");
       if (
@@ -222,10 +222,19 @@ export class ExecutorGmail {
       const batch = yield* Effect.try({
         try: () =>
           events.map((raw) => {
-            const { id, subject, from, to } = fields(raw);
+            const { id, subject, from, to, threadId, snippet } = fields(raw);
             if (typeof id !== "string" || !/^[a-f0-9]{1,40}$/i.test(id)) throw fail("format");
             const event = decodeEvent({ id, subject, from, to, type: "gmail" }, resource.account);
-            return { ...event, reference: address + ":" + id };
+            return {
+              ...event,
+              reference: address + ":" + id,
+              ...(semantic && typeof threadId === "string" && /^[a-f0-9]{1,40}$/i.test(threadId)
+                ? { conversation: digest(threadId) }
+                : {}),
+              ...(semantic && typeof snippet === "string"
+                ? { preview: event.preview + " " + snippet.slice(0, 240) }
+                : {}),
+            };
           }),
         catch: () => fail("format"),
       });

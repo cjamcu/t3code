@@ -59,6 +59,7 @@ export function BotWatches({ name, threadId, environmentId, busy, watches, run }
   const [instruction, setInstruction] = useState("");
   const [resource, setResource] = useState("");
   const [autoRoute, setAutoRoute] = useState(false);
+  const [semanticRouting, setSemanticRouting] = useState(false);
   const [polling, setPolling] = useState(false);
   const [seconds, setSeconds] =
     useState<(typeof BOT_POLL_INTERVALS)[number]>(DEFAULT_BOT_POLL_SECONDS);
@@ -72,6 +73,7 @@ export function BotWatches({ name, threadId, environmentId, busy, watches, run }
     setInstruction(row?.instruction ?? "");
     setResource(row?.resource ?? "");
     setAutoRoute(row?.autoRoute ?? false);
+    setSemanticRouting(row?.semanticRouting ?? false);
     setPolling(row?.polling ?? false);
     setSeconds(row?.pollIntervalSeconds ?? DEFAULT_BOT_POLL_SECONDS);
   }
@@ -157,7 +159,11 @@ export function BotWatches({ name, threadId, environmentId, busy, watches, run }
               {w.paused ? gt`Resume` : gt`Pause`}
             </Button>
           </div>
-          {w.autoRoute ? <p className="text-xs font-medium">{gt`Automatic routing`}</p> : null}
+          {w.autoRoute ? (
+            <p className="text-xs font-medium">
+              {w.semanticRouting ? gt`AI routing` : gt`Automatic routing`}
+            </p>
+          ) : null}
           <p className="wrap-anywhere">{w.instruction}</p>
           <p role="status" className="text-xs text-muted-foreground">
             {status(w)}
@@ -185,7 +191,16 @@ export function BotWatches({ name, threadId, environmentId, busy, watches, run }
             />
           </label>
           {current?.choices.length ? (
-            <Select value={resource} onValueChange={(v) => setResource(v ?? "")}>
+            <Select
+              value={resource}
+              onValueChange={(v) => {
+                if (v !== resource) {
+                  setResource(v ?? "");
+                  setSemanticRouting(false);
+                  if (!v) setAutoRoute(false);
+                }
+              }}
+            >
               <SelectTrigger size="sm" aria-label={gt`Choose a resource`}>
                 <SelectValue>
                   {current.choices.find((c) => c.key === resource)?.label ?? gt`Automatic`}
@@ -204,10 +219,30 @@ export function BotWatches({ name, threadId, environmentId, busy, watches, run }
           {resource || autoRoute ? (
             <div className="space-y-1">
               <label className="flex items-center gap-2">
-                <Switch size="sm" checked={autoRoute} onCheckedChange={setAutoRoute} />
+                <Switch
+                  size="sm"
+                  checked={autoRoute}
+                  onCheckedChange={(enabled) => {
+                    setAutoRoute(enabled);
+                    if (!enabled) setSemanticRouting(false);
+                  }}
+                />
                 {gt`Automatic routing`}
               </label>
               <p className="text-xs text-muted-foreground">{gt`Send each event to one matching bot with access. This bot handles the rest.`}</p>
+              {autoRoute && resource ? (
+                <div className="mt-2 space-y-1 border-l pl-3">
+                  <label className="flex items-center gap-2">
+                    <Switch
+                      size="sm"
+                      checked={semanticRouting}
+                      onCheckedChange={setSemanticRouting}
+                    />
+                    {gt`AI routing`}
+                  </label>
+                  <p className="text-xs text-muted-foreground">{gt`Sends short event excerpts and bot roles to your text generation model to choose a bot. This uses model credits.`}</p>
+                </div>
+              ) : null}
             </div>
           ) : null}
           <label className="flex items-center gap-2">
@@ -248,6 +283,7 @@ export function BotWatches({ name, threadId, environmentId, busy, watches, run }
                     server,
                     ...(instruction.trim() ? { instruction: instruction.trim() } : {}),
                     autoRoute,
+                    ...(autoRoute && semanticRouting ? { semanticRouting: true } : {}),
                     polling,
                     ...(polling ? { pollIntervalSeconds: seconds } : {}),
                     ...(resource ? { resource } : {}),

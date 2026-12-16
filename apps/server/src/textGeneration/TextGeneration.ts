@@ -42,6 +42,7 @@ export class TextGeneration extends Context.Service<TextGeneration, ProviderText
 ) {}
 
 type TextGenerationOp =
+  | "classifyBotEvents"
   | "generateCommitMessage"
   | "generatePrContent"
   | "generateBranchName"
@@ -87,7 +88,9 @@ export const make = Effect.gen(function* () {
     const rejectedId = selection.instanceId;
     if (textGenerator !== undefined && operation !== "generateReviewGuide") {
       return yield* invoke(
-        TextGenerationOperations.fromRunner("TextGenerator", textGenerator),
+        TextGenerationOperations.fromRunner("TextGenerator", textGenerator, {
+          toolFreeClassification: true,
+        }),
         selection,
       );
     }
@@ -115,7 +118,22 @@ export const make = Effect.gen(function* () {
             ?.supportsTextGeneration === false ||
           (selected.status === "error" &&
             (!selected.installed || selected.auth.status === "unauthenticated"))));
-    if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
+    if (operation === "classifyBotEvents") {
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (
+        !settings ||
+        !selected?.enabled ||
+        unusable ||
+        exhaustedUsageWindow(selected, now, selection.model) ||
+        !resolveProjectProviderInstanceEnabled(settings, projectId ?? null, selection.instanceId)
+      )
+        return yield* new TextGenerationError({
+          operation,
+          detail: "The selected routing model is unavailable.",
+        });
+    } else if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(
           (cause) =>
@@ -174,6 +192,21 @@ export const make = Effect.gen(function* () {
     );
   });
   return TextGeneration.of({
+    classifyBotEvents: Effect.fn("TextGeneration.classifyBotEvents")(function (input) {
+      return generate(
+        "classifyBotEvents",
+        input.modelSelection,
+        input.projectId,
+        (service, modelSelection) =>
+          service.classifyBotEvents?.({ ...input, modelSelection }) ??
+          Effect.fail(
+            new TextGenerationError({
+              operation: "classifyBotEvents",
+              detail: "The selected provider cannot route events without tools.",
+            }),
+          ),
+      );
+    }),
     generateCommitMessage: Effect.fn("TextGeneration.generateCommitMessage")(function (input) {
       return generate(
         "generateCommitMessage",
